@@ -37,6 +37,8 @@ public final class RegistoService implements AutoCloseable {
 
     private final RegistoLog registoLog;
     private final ArquivoLocal arquivo;
+    private final Replication replication;
+    public Replication replication() { return replication; }
 
     private final ThreadPoolExecutor executor;
 
@@ -55,6 +57,8 @@ public final class RegistoService implements AutoCloseable {
         byte[] chave = masterKey.getBytes();
         try { this.arquivo = new ArquivoLocal(registoLog, chave, dados); }
         finally { java.util.Arrays.fill(chave, (byte) 0); }
+        this.replication = new Replication(dados);
+        this.arquivo.setReplication(replication);
 
         /*
          * Uma única thread preserva a ordem
@@ -222,6 +226,10 @@ public final class RegistoService implements AutoCloseable {
          * a thread de escrita terminar.
          */
         try { arquivo.close(); }
-        finally { registoLog.close(); }
+        finally {
+            try { replication.close(); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IOException(e); }
+            finally { registoLog.close(); }
+        }
     }
 }

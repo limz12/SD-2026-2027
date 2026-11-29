@@ -28,6 +28,9 @@ public final class LeaderBot {
                 "tpf.chunkMaxBytes",
                 "tpf.padBytes",
                 "tpf.selagemMs"
+                ,"tpf.porto", "tpf.periodoHbMs", "tpf.suspeitaMs", "tpf.mortaMs",
+                "tpf.tokenValidadeMs", "tpf.r", "tpf.wMin", "tpf.ackTimeoutMs",
+                "tpf.maxRondas", "tpf.margemBytes", "tpf.alfa", "tpf.backoffMinMs", "tpf.backoffMaxMs"
             );
 
     private LeaderBot() {

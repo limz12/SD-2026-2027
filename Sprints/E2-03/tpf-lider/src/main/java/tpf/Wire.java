@@ -18,6 +18,19 @@ package tpf;
  * serializado antes do padding e da cifra.
  */
 public final class Wire {
+    public static final int PORTO = lerInteiroPositivo("tpf.porto", 8765);
+    public static final long PERIODO_HB_MS = lerLongPositivo("tpf.periodoHbMs", 2000);
+    public static final long SUSPEITA_MS = lerLongPositivo("tpf.suspeitaMs", 6000);
+    public static final long MORTA_MS = lerLongPositivo("tpf.mortaMs", 10000);
+    public static final long TOKEN_VALIDADE_MS = lerLongPositivo("tpf.tokenValidadeMs", 600000);
+    public static final int R = lerInteiroPositivo("tpf.r", 3);
+    public static final int W_MIN = lerInteiroPositivo("tpf.wMin", 2);
+    public static final long ACK_TIMEOUT_MS = lerLongPositivo("tpf.ackTimeoutMs", 4000);
+    public static final int MAX_RONDAS = lerInteiroPositivo("tpf.maxRondas", 3);
+    public static final long MARGEM_BYTES = lerLongPositivo("tpf.margemBytes", 65536);
+    public static final double ALFA = Double.parseDouble(System.getProperty("tpf.alfa", "1.0"));
+    public static final long BACKOFF_MIN_MS = lerLongPositivo("tpf.backoffMinMs", 1000);
+    public static final long BACKOFF_MAX_MS = lerLongPositivo("tpf.backoffMaxMs", 30000);
 
     public static final int CHUNK_MAX_BYTES =
             lerInteiroPositivo("tpf.chunkMaxBytes", 65536);

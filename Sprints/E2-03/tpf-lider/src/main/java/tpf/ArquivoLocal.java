@@ -31,6 +31,20 @@ public final class ArquivoLocal implements AutoCloseable {
     private Chunk aberto = new Chunk();
     private ScheduledFuture<?> prazo;
     private IOException falha;
+    private Replication replication;
+    public synchronized void setReplication(Replication replication) throws IOException {
+        this.replication = replication;
+        for (String linha : Files.readAllLines(eventos)) {
+            String[] p = linha.split(";", 3);
+            if (p.length == 3 && p[1].equals("SELADO")) {
+                String[] d = p[2].split(";");
+                String id = d[0].substring(8);
+                String[] lsns = d[1].substring(4).split("\\.\\.");
+                replication.selado(id, Long.parseLong(lsns[0]), Long.parseLong(lsns[1]),
+                        Long.parseLong(d[2].substring(8)));
+            }
+        }
+    }
 
     private record ChunkRecuperado(String id, List<Registo> registos, int tamanho) { }
 
@@ -254,6 +268,7 @@ public final class ArquivoLocal implements AutoCloseable {
             escreverNovo(ficheiro(id, ".pending"), new byte[0]);
             concluirPendente(id);
             evento("SELADO", "chunkId=" + id + ";lsn=" + de + ".." + ate + ";tamanho=" + bin.length);
+            if (replication != null) replication.selado(id, de, ate, bin.length);
             Files.delete(ficheiro(id, ".pending"));
             if (prazo != null) prazo.cancel(false);
             aberto = new Chunk();

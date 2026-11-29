@@ -195,10 +195,7 @@ public final class SlashCommandListener extends ListenerAdapter {
                 cmdRegistar(event);
 
             case "estado" ->
-                event.reply(
-                    "`/estado` recebido — "
-                    + "ainda não implementado"
-                ).queue();
+                event.reply(registoService.replication().estado()).queue();
 
             case "config" ->
                 cmdConfig(event);
@@ -207,10 +204,7 @@ public final class SlashCommandListener extends ListenerAdapter {
                 cmdRecuperar(event);
 
             case "replica-token" ->
-                event.reply(
-                    "`/replica-token` recebido — "
-                    + "ainda não implementado"
-                ).queue();
+                event.reply(registoService.replication().hub().gerarToken()).setEphemeral(true).queue();
 
             case "replica-remover" ->
                 cmdReplicaRemover(event);
@@ -492,11 +486,11 @@ public final class SlashCommandListener extends ListenerAdapter {
             return;
         }
 
-        event.reply(
-            "`/replica-remover` recebido: id="
-            + id
-            + " — ainda não implementado"
-        ).queue();
+        try {
+            registoService.replication().hub().remover(id);
+            registoService.replication().registry().remover(id);
+            event.reply("Réplica removida: " + id).setEphemeral(true).queue();
+        } catch (IOException e) { responderErro(event, "Falha ao remover réplica."); }
     }
 
     private void cmdRajada(

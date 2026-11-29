@@ -1,2 +1,7 @@
+tpf\PubSubHubTest$Connection.class
+tpf\PubSubHubTest.class
+tpf\WebSocketIntegrationTest.class
 tpf\ChunkCryptoTest.class
 tpf\ArquivoLocalRecoveryTest.class
+tpf\WebSocketIntegrationTest$1.class
+tpf\ReplicationCoreTest.class
