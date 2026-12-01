@@ -1,94 +1,94 @@
 package tpf;
 
-/**
- * Configuração partilhada do projeto TPF.
- *
- * Propriedades JVM:
- *
- * -Dtpf.chunkMaxBytes=<bytes>
- * -Dtpf.padBytes=<bytes>
- * -Dtpf.selagemMs=<ms>
- *
- * Quando uma propriedade não é fornecida,
- * utiliza-se o valor predefinido.
- *
- * Valores inválidos impedem o arranque.
- *
- * CHUNK_MAX_BYTES aplica-se ao conteúdo
- * serializado antes do padding e da cifra.
- */
+import java.util.HashSet;
+import java.util.Set;
+
+/** Parâmetros de arranque e tópicos comuns ao líder e à réplica. */
 public final class Wire {
 
-    public static final int CHUNK_MAX_BYTES =
-            lerInteiroPositivo("tpf.chunkMaxBytes", 65536);
+    // Preenchido apenas durante a inicialização das constantes abaixo.
+    private static final Set<String> PROPRIEDADES = new HashSet<>();
 
-    public static final int PAD_BYTES =
-            lerInteiroPositivo("tpf.padBytes", 4096);
+    public static final int CHUNK_MAX_BYTES = lerInteiroPositivo("tpf.chunkMaxBytes", 65536);
+    public static final int PAD_BYTES = lerInteiroPositivo("tpf.padBytes", 4096);
+    public static final long SELAGEM_MS = lerLong("tpf.selagemMs", 5000, 1, Long.MAX_VALUE);
 
-    public static final long SELAGEM_MS =
-            lerLongPositivo("tpf.selagemMs", 5000L);
+    public static final int PORTO = (int) lerLong("tpf.porto", 8765, 1, 65535);
+    public static final long PERIODO_HB_MS = lerLong("tpf.periodo", 2000, 1, Long.MAX_VALUE);
+    public static final long SUSPEITA_MS = lerLong("tpf.suspeita", 6000, 1, Long.MAX_VALUE);
+    public static final long MORTA_MS = lerLong("tpf.morta", 10000, 1, Long.MAX_VALUE);
+    public static final long TOKEN_VALIDADE_MS = lerLong("tpf.tokenValidade", 600000, 1, Long.MAX_VALUE);
+    public static final int R = lerInteiroPositivo("tpf.r", 3);
+    public static final int W_MIN = lerInteiroPositivo("tpf.wMin", 2);
+    public static final long ACK_TIMEOUT_MS = lerLong("tpf.ackTimeout", 4000, 1, Long.MAX_VALUE);
+    public static final int MAX_RONDAS = lerInteiroPositivo("tpf.maxRondas", 3);
+    public static final long MARGEM_BYTES = lerLong("tpf.margem", 65536, 0, Long.MAX_VALUE);
+    public static final double ALFA = lerAlfa();
+    public static final long BACKOFF_MIN_MS = lerLong("tpf.backoffMin", 1000, 1, Long.MAX_VALUE);
+    public static final long BACKOFF_MAX_MS = lerLong("tpf.backoffMax", 30000, 1, Long.MAX_VALUE);
+
+    public static final String TOPICO_LIDER = "tpf-lider";
+    public static final String TOPICO_CTL = "tpf-ctl";
 
     private Wire() {
-        // Classe utilitária.
     }
 
-    private static int lerInteiroPositivo(
-            String propriedade,
-            int predefinido) {
+    public static String topicReplica(String id) {
+        return "tpf-r-" + id;
+    }
 
-        String valor = System.getProperty(propriedade);
+    public static int acksParaDuravel() {
+        return Math.max(W_MIN, R / 2 + 1);
+    }
 
-        if (valor == null) {
-            return predefinido;
-        }
-
-        try {
-            int numero = Integer.parseInt(valor);
-
-            if (numero <= 0) {
-                throw new NumberFormatException();
+    /** Rejeita propriedades tpf.* que não pertencem a Wire nem ao processo que o usa. */
+    public static void validarNomesPropriedades(String... adicionais) {
+        Set<String> permitidas = Set.of(adicionais);
+        for (String nome : System.getProperties().stringPropertyNames()) {
+            if (nome.startsWith("tpf.") && !PROPRIEDADES.contains(nome) && !permitidas.contains(nome)) {
+                throw new IllegalArgumentException("Propriedade JVM desconhecida: " + nome);
             }
-
-            return numero;
-
-        } catch (NumberFormatException e) {
-            throw new IllegalArgumentException(
-                "Propriedade JVM inválida: "
-                + propriedade
-                + "='" + valor
-                + "' (esperado inteiro positivo)",
-                e
-            );
+        }
+        if (W_MIN > R) {
+            throw new IllegalArgumentException("tpf.wMin (" + W_MIN + ") não pode exceder tpf.r (" + R + ")");
         }
     }
 
-    private static long lerLongPositivo(
-            String propriedade,
-            long predefinido) {
+    private static int lerInteiroPositivo(String propriedade, int predefinido) {
+        return (int) lerLong(propriedade, predefinido, 1, Integer.MAX_VALUE);
+    }
 
-        String valor = System.getProperty(propriedade);
-
-        if (valor == null) {
-            return predefinido;
-        }
-
+    private static long lerLong(String propriedade, long predefinido, long minimo, long maximo) {
+        String valor = lerPropriedade(propriedade, Long.toString(predefinido));
+        long numero;
         try {
-            long numero = Long.parseLong(valor);
-
-            if (numero <= 0) {
-                throw new NumberFormatException();
-            }
-
-            return numero;
-
+            numero = Long.parseLong(valor);
         } catch (NumberFormatException e) {
-            throw new IllegalArgumentException(
-                "Propriedade JVM inválida: "
-                + propriedade
-                + "='" + valor
-                + "' (esperado inteiro positivo)",
-                e
-            );
+            throw new IllegalArgumentException("Propriedade JVM inválida: " + propriedade + "='" + valor + "'", e);
         }
+        if (numero < minimo || numero > maximo) {
+            throw new IllegalArgumentException("Propriedade JVM fora do intervalo " + minimo + ".." + maximo
+                    + ": " + propriedade + "='" + valor + "'");
+        }
+        return numero;
+    }
+
+    private static double lerAlfa() {
+        String valor = lerPropriedade("tpf.alfa", "1.0");
+        double alfa;
+        try {
+            alfa = Double.parseDouble(valor);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("Propriedade JVM inválida: tpf.alfa='" + valor + "'", e);
+        }
+        if (!Double.isFinite(alfa) || alfa < 0) {
+            throw new IllegalArgumentException("tpf.alfa deve ser um número finito não negativo: " + valor);
+        }
+        return alfa;
+    }
+
+    private static String lerPropriedade(String nome, String predefinido) {
+        PROPRIEDADES.add(nome);
+        return System.getProperty(nome, predefinido);
     }
 }
