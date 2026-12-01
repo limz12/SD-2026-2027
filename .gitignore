@@ -6,3 +6,11 @@
 **/dados-lider/
 # Artefactos Maven do sprint E2-02
 /Sprints/E2-02/tpf-lider/target/
+
+# Artefactos Maven do sprint E2-03
+/Sprints/E2-03/tpf-lider/target/
+/Sprints/E2-03/tpf-replica/target/
+
+# Chaves locais das réplicas
+**/dados-*/chaves/
+**/dados-*/.chaves-*/

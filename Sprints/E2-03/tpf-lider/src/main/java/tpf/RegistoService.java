@@ -9,6 +9,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 /**
  * Coordena a execução assíncrona dos pedidos
@@ -25,8 +26,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * - um registo de cada vez;
  * - sem bloqueio das threads de eventos JDA.
  *
- * A durabilidade é garantida por RegistoLog,
+ * A persistência local é garantida por RegistoLog,
  * que executa FileChannel.force(true).
+ * O catálogo acompanha a durabilidade replicada.
  *
  * Este serviço não implementa chunks,
  * eventos REGISTO ou cifra.
@@ -47,13 +49,17 @@ public final class RegistoService implements AutoCloseable {
      * Recebe a instância única de RegistoLog.
      */
     public RegistoService(RegistoLog registoLog, MasterKey masterKey, java.nio.file.Path dados) throws IOException {
+        this(registoLog, masterKey, dados, ignorado -> { });
+    }
 
+    RegistoService(RegistoLog registoLog, MasterKey masterKey, java.nio.file.Path dados,
+                   Consumer<ChunkSelado> aoSelar) throws IOException {
         this.registoLog = Objects.requireNonNull(
             registoLog,
             "RegistoLog é obrigatória."
         );
         byte[] chave = masterKey.getBytes();
-        try { this.arquivo = new ArquivoLocal(registoLog, chave, dados); }
+        try { this.arquivo = new ArquivoLocal(registoLog, chave, dados, aoSelar); }
         finally { java.util.Arrays.fill(chave, (byte) 0); }
 
         /*

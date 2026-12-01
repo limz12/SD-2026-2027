@@ -21,12 +21,14 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 /** Coordena a escrita durável, a selagem e a recuperação local. */
 public final class ArquivoLocal implements AutoCloseable {
     private final RegistoLog log;
     private final ChunkCrypto crypto;
     private final Path selados, eventos;
+    private final Consumer<ChunkSelado> aoSelar;
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
     private Chunk aberto = new Chunk();
     private ScheduledFuture<?> prazo;
@@ -35,8 +37,13 @@ public final class ArquivoLocal implements AutoCloseable {
     private record ChunkRecuperado(String id, List<Registo> registos, int tamanho) { }
 
     public ArquivoLocal(RegistoLog log, byte[] key, Path dados) throws IOException {
+        this(log, key, dados, ignorado -> { });
+    }
+
+    ArquivoLocal(RegistoLog log, byte[] key, Path dados, Consumer<ChunkSelado> aoSelar) throws IOException {
         this.log = log;
         this.crypto = new ChunkCrypto(key);
+        this.aoSelar = aoSelar;
         this.selados = dados.resolve("selados");
         this.eventos = dados.resolve("eventos-lider.txt");
         Files.createDirectories(selados);
@@ -49,14 +56,7 @@ public final class ArquivoLocal implements AutoCloseable {
     }
 
     private void evento(String tipo, String detalhe) throws IOException {
-        byte[] linha = (System.currentTimeMillis() + ";" + tipo + ";" + detalhe + "\n").getBytes(StandardCharsets.UTF_8);
-        try (FileChannel c = FileChannel.open(eventos, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND)) {
-            ByteBuffer b = ByteBuffer.wrap(linha);
-            while (b.hasRemaining()) {
-                if (c.write(b) <= 0) throw new IOException("Escrita de evento sem progresso");
-            }
-            c.force(true);
-        }
+        EventosLider.registar(eventos, tipo, detalhe);
     }
 
     /** Grava e força o ficheiro temporário antes da publicação. */
@@ -207,6 +207,11 @@ public final class ArquivoLocal implements AutoCloseable {
             if (!eventosVerificados.containsKey(chunk.id())) evento("SELADO", detalhe(chunk));
             if (pendentes.contains(chunk.id())) Files.delete(ficheiro(chunk.id(), ".pending"));
         }
+        for (ChunkRecuperado chunk : chunks) {
+            List<Registo> registos = chunk.registos();
+            aoSelar.accept(new ChunkSelado(chunk.id(), registos.get(0).getLsn(),
+                    registos.get(registos.size() - 1).getLsn(), chunk.tamanho()));
+        }
         while (indice < logRegistos.size()) {
             aberto.adicionar(logRegistos.get(indice++));
             if (aberto.tamanho() >= Wire.CHUNK_MAX_BYTES) selar();
@@ -258,6 +263,7 @@ public final class ArquivoLocal implements AutoCloseable {
             if (prazo != null) prazo.cancel(false);
             aberto = new Chunk();
             prazo = null;
+            aoSelar.accept(new ChunkSelado(id, de, ate, bin.length));
         } catch (GeneralSecurityException e) { throw new IOException("Falha criptográfica", e); }
     }
 
