@@ -16,7 +16,7 @@ O cabeçalho `.hdr` contém uma linha `keyVersion;salt;nonce`: versão decimal, 
 
 O ficheiro `eventos-lider.txt` regista `instante;REGISTO;lsn=<n>` e `instante;SELADO;chunkId=<id>;lsn=<primeiro>..<último>;tamanho=<bytes cifrados>`. As entradas de texto usam IDs numéricos Discord para autor e canal. Mensagens sem texto, mensagens de bots e webhooks são ignoradas.
 
-Em PowerShell, a partir da pasta `tpf-lider`, `mvn test` executa os testes automáticos e `./iniciar-bot.ps1` inicia o bot com a pasta `dados-lider`. As variáveis do Discord são procuradas em `Sprints/E2-02/tpf-lider/src/main/java/tpf/.env`, relativamente à raiz do repositório.
+Em PowerShell, a partir da pasta `tpf-lider`, `mvn test` executa os testes automáticos e `./iniciar-bot.ps1` inicia o bot com a pasta `dados-lider`. As variáveis do Discord são procuradas em `Sprints/E2-03/tpf-lider/src/main/java/tpf/.env`, relativamente à raiz do repositório.
 
 Bot líder desenvolvido em **Java 17+**, utilizando a biblioteca **JDA (Java Discord API)**, responsável pela receção e encaminhamento dos comandos e mensagens do canal `#arquivo`.
 

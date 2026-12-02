@@ -14,3 +14,7 @@
 # Chaves locais das réplicas
 **/dados-*/chaves/
 **/dados-*/.chaves-*/
+
+# Dados e eventos locais das réplicas (não são código-fonte)
+**/tpf-replica/dados-*/
+**/tpf-replica/eventos-*.txt
