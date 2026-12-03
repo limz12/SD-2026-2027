@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.security.GeneralSecurityException;
 import java.security.Signature;
@@ -38,10 +39,9 @@ public final class ReplicaService {
 
     private final String id;
     private final URI url;
-    private final long quota;
     private final Path eventos;
     private final IdentidadeReplica identidade;
-    private final ArmazemReplica armazem;
+    private final OperacoesReplica operacoes;
     // O armazenamento, os ACK e os HB correm na mesma fila e mantêm a ordem de envio.
     private final ScheduledExecutorService tarefas = Executors.newSingleThreadScheduledExecutor();
 
@@ -49,10 +49,25 @@ public final class ReplicaService {
             throws IOException, GeneralSecurityException {
         this.id = id;
         this.url = url;
-        this.quota = quota;
         eventos = pasta.resolveSibling("eventos-" + id + ".txt");
         identidade = IdentidadeReplica.abrir(pasta);
-        armazem = new ArmazemReplica(pasta, quota);
+        operacoes = new OperacoesReplica(id, quota, new ArmazemReplica(pasta, quota), this::registar);
+        guardarInfo(pasta, id, quota);
+    }
+
+    /** Metadados não secretos para análise offline da quota efetivamente configurada. */
+    static void guardarInfo(Path pasta, String id, long quota) throws IOException {
+        validarId(id);
+        if (quota < 0) throw new IllegalArgumentException("Quota negativa");
+        Path temporario = Files.createTempFile(pasta, "replica-info-", ".tmp");
+        try {
+            Files.writeString(temporario, id + ";" + quota + "\n", StandardCharsets.UTF_8,
+                StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.SYNC);
+            Files.move(temporario, pasta.resolve("replica-info.txt"),
+                StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            Files.deleteIfExists(temporario);
+        }
     }
 
     public static void main(String[] args) {
@@ -290,10 +305,15 @@ public final class ReplicaService {
                     }
                     concluirAutenticacao(socket);
                 }
-            } else if (mensagem.tipo() == Tipo.STORE) {
-                guardar(socket, mensagem.campos());
             } else {
-                registar("ERRO", "Mensagem inesperada do hub: " + mensagem.tipo());
+                MensagemWire resposta;
+                try {
+                    resposta = operacoes.processar(mensagem);
+                } catch (IOException | IllegalArgumentException e) {
+                    registar("ERRO", mensagem.tipo().codigo() + " recusado: " + e.getMessage());
+                    return;
+                }
+                if (resposta != null) publicar(socket, resposta);
             }
         }
 
@@ -312,40 +332,22 @@ public final class ReplicaService {
             confirmada = true;
             enviar(socket, Tipo.SUB, Wire.topicReplica(id));
             enviar(socket, Tipo.SUB, Wire.TOPICO_CTL);
-            publicar(socket, Tipo.INVENTARIO, id, String.join(",", armazem.inventario()));
+            publicar(socket, operacoes.inventario("espontaneo"));
             enviarHeartbeat(socket);
             heartbeat = tarefas.scheduleWithFixedDelay(() -> processar(socket, () -> enviarHeartbeat(socket)),
                     Wire.PERIODO_HB_MS, Wire.PERIODO_HB_MS, TimeUnit.MILLISECONDS);
             if (pronta.complete(null)) registar("LIGADO", "id=" + id);
         }
 
-        private void enviarHeartbeat(WebSocket socket) throws InterruptedException, ExecutionException, TimeoutException {
-            publicar(socket, Tipo.HB, id, Long.toString(armazem.usados()), Long.toString(quota));
-        }
-
-        private void guardar(WebSocket socket, List<String> campos)
-                throws InterruptedException, ExecutionException, TimeoutException {
-            String chunkId = campos.get(0);
-            ArmazemReplica.Resultado resultado;
-            try {
-                resultado = armazem.guardar(chunkId, campos.get(1), campos.get(2));
-            } catch (IOException e) {
-                registar("ERRO", "STORE recusado: " + e.getMessage());
-                return;
-            }
-            if (resultado == ArmazemReplica.Resultado.QUOTA) {
-                registar("QUOTA", chunkId + " usados=" + armazem.usados() + " quota=" + quota);
-                return;
-            }
-            registar("STORE", chunkId + " " + resultado);
-            publicar(socket, Tipo.ACK, id, chunkId, chunkId);
+        private void enviarHeartbeat(WebSocket socket)
+                throws IOException, InterruptedException, ExecutionException, TimeoutException {
+            publicar(socket, operacoes.heartbeat(System.currentTimeMillis()));
         }
     }
 
-    private static void publicar(WebSocket socket, Tipo tipo, String... campos)
+    private static void publicar(WebSocket socket, MensagemWire mensagem)
             throws InterruptedException, ExecutionException, TimeoutException {
-        String mensagem = new MensagemWire(tipo, List.of(campos)).encode();
-        enviar(socket, Tipo.PUB, Wire.TOPICO_LIDER, mensagem);
+        enviar(socket, Tipo.PUB, Wire.TOPICO_LIDER, mensagem.encode());
     }
 
     private static void enviar(WebSocket socket, Tipo tipo, String... campos)

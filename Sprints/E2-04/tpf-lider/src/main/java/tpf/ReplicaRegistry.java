@@ -15,7 +15,8 @@ import tpf.HeartbeatMonitor.Estado;
 /** Coordena o estado e o espaço das réplicas sob o mesmo bloqueio. */
 public final class ReplicaRegistry {
     public record Replica(String id, Estado estado, long quota, long usados, long reservados,
-                          long ultimoHeartbeatNanos) { }
+                          long ultimoHeartbeatNanos, long hb, long nChunks, long versaoManifesto,
+                          long tempoRespostaMs) { }
 
     private static final class RegistoReplica {
         private final HeartbeatMonitor monitor = new HeartbeatMonitor(Wire.SUSPEITA_MS, Wire.MORTA_MS);
@@ -23,6 +24,9 @@ public final class ReplicaRegistry {
         private long quota;
         private long usados;
         private long reservados;
+        private long hb;
+        private long nChunks;
+        private long versaoManifesto;
 
         private long livre() {
             long disponivel = quota - usados;
@@ -48,21 +52,44 @@ public final class ReplicaRegistry {
     }
 
     public synchronized void onHeartbeat(String idAutenticado, MensagemWire mensagem) {
+        onHeartbeat(idAutenticado, mensagem, System.currentTimeMillis());
+    }
+
+    public synchronized void onHeartbeat(String idAutenticado, MensagemWire mensagem, long rececaoMs) {
         if (mensagem.tipo() != MensagemWire.Tipo.HB || !idAutenticado.equals(mensagem.campos().get(0))) {
             throw new IllegalArgumentException("HB incompatível com a identidade autenticada");
         }
-        long usados = Long.parseLong(mensagem.campos().get(1));
+        boolean completo = mensagem.campos().size() == 6;
+        long usados = Long.parseLong(mensagem.campos().get(completo ? 3 : 1));
         long quota = Long.parseLong(mensagem.campos().get(2));
         if (usados < 0 || quota < 0) throw new IllegalArgumentException("Ocupação ou quota inválida");
 
+        boolean conhecida = replicas.containsKey(idAutenticado);
         RegistoReplica replica = replicas.computeIfAbsent(idAutenticado, ignorada -> new RegistoReplica());
         Estado anterior = replica.monitor.estado();
         // O transporte entrega por ordem os ACK e os HB desta ligação. O HB substitui
         // a estimativa de ocupação, mas deixa intactas as reservas de outros chunks.
         replica.usados = usados;
         replica.quota = quota;
-        replica.monitor.onHeartbeat(relogioNanos.getAsLong());
+        if (completo) {
+            replica.hb = Long.parseLong(mensagem.campos().get(1));
+            replica.nChunks = Long.parseLong(mensagem.campos().get(4));
+            replica.versaoManifesto = Long.parseLong(mensagem.campos().get(5));
+        }
+        if (completo) replica.monitor.onHeartbeat(relogioNanos.getAsLong(), replica.hb, rececaoMs);
+        else replica.monitor.onHeartbeat(relogioNanos.getAsLong());
         registarTransicao(idAutenticado, anterior, replica.monitor.estado());
+        if (conhecida && anterior == Estado.MORTA) registarEvento("REGRESSO", idAutenticado);
+    }
+
+    public synchronized void onInventario(String id) {
+        boolean conhecida = replicas.containsKey(id);
+        RegistoReplica replica = replicas.computeIfAbsent(id, ignorada -> new RegistoReplica());
+        replica.monitor.atualizarEstado(relogioNanos.getAsLong());
+        Estado anterior = replica.monitor.estado();
+        replica.monitor.onHeartbeat(relogioNanos.getAsLong());
+        registarTransicao(id, anterior, Estado.VIVA);
+        if (conhecida && anterior == Estado.MORTA) registarEvento("REGRESSO", id);
     }
 
     public synchronized void atualizarEstados() {
@@ -120,7 +147,8 @@ public final class ReplicaRegistry {
         return replicas.entrySet().stream().map(entrada -> {
             RegistoReplica replica = entrada.getValue();
             return new Replica(entrada.getKey(), replica.monitor.estado(), replica.quota, replica.usados,
-                    replica.reservados, replica.monitor.ultimoHeartbeatNanos());
+                    replica.reservados, replica.monitor.ultimoHeartbeatNanos(),
+                    replica.hb, replica.nChunks, replica.versaoManifesto, replica.monitor.tempoRespostaMs());
         }).toList();
     }
 
@@ -135,8 +163,13 @@ public final class ReplicaRegistry {
     private void registarTransicao(String id, Estado anterior, Estado atual) {
         if (anterior == atual) return;
         String detalhe = id + " " + anterior + " -> " + atual;
+        registarEvento("ESTADO", detalhe);
+        if (atual == Estado.SUSPEITA || atual == Estado.MORTA) registarEvento(atual.name(), id);
+    }
+
+    private void registarEvento(String tipo, String detalhe) {
         try {
-            EventosLider.registar(eventos, "ESTADO", detalhe);
+            EventosLider.registar(eventos, tipo, detalhe);
         } catch (IOException e) {
             System.err.println("ERRO ao escrever ESTADO " + detalhe + ": " + e.getMessage());
         }

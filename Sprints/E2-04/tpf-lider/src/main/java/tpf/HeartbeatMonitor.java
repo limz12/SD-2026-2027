@@ -9,6 +9,7 @@ public final class HeartbeatMonitor {
     private final long suspeitaNanos;
     private final long mortaNanos;
     private long ultimoHeartbeatNanos;
+    private long tempoRespostaMs = Long.MAX_VALUE;
     private Estado estado = Estado.MORTA;
 
     HeartbeatMonitor(long suspeitaMs, long mortaMs) {
@@ -24,6 +25,16 @@ public final class HeartbeatMonitor {
         ultimoHeartbeatNanos = agoraNanos;
         estado = Estado.VIVA;
     }
+
+    // Nos ensaios os processos partilham a maquina e o relogio civil.
+    // Mede o atraso observado do HB; nao e uma medicao de ida e volta.
+    void onHeartbeat(long agoraNanos, long emissaoMs, long rececaoMs) {
+        onHeartbeat(agoraNanos);
+        tempoRespostaMs = emissaoMs >= 0 && rececaoMs >= emissaoMs
+                ? rececaoMs - emissaoMs : Long.MAX_VALUE;
+    }
+
+    long tempoRespostaMs() { return tempoRespostaMs; }
 
     void atualizarEstado(long agoraNanos) {
         if (estado == Estado.MORTA) return;

@@ -9,6 +9,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
@@ -67,8 +68,7 @@ public final class SlashCommandListener extends ListenerAdapter {
     /**
      * Definição dos comandos Discord.
      *
-     * Os comandos ainda não implementados
-     * mantêm as respostas provisórias.
+     * Inclui os comandos de recuperacao e configuracao dinamica do E2-04.
      */
     public static List<CommandData> comandos() {
 
@@ -424,7 +424,7 @@ public final class SlashCommandListener extends ListenerAdapter {
 
         Throwable atual = erro;
 
-        while (atual instanceof CompletionException
+        while ((atual instanceof CompletionException || atual instanceof ExecutionException)
                 && atual.getCause() != null) {
 
             atual = atual.getCause();
@@ -433,58 +433,37 @@ public final class SlashCommandListener extends ListenerAdapter {
         return atual;
     }
 
-    private void cmdConfig(
-            SlashCommandInteractionEvent event) {
-
+    private void cmdConfig(SlashCommandInteractionEvent event) {
         if (!"r".equals(event.getSubcommandName())) {
+            responderErro(event, "Subcomando de configuração desconhecido.");
             return;
         }
-
-        int n = event.getOption("n").getAsInt();
-
-        if (n < 0) {
-
-            responderErro(
-                event,
-                "`<n>` deve ser >= 0."
-            );
-
+        var opcao = event.getOption("n");
+        if (opcao == null) { responderErro(event, "É obrigatório indicar o valor de R."); return; }
+        long n = opcao.getAsLong();
+        if (n < Math.max(1, Wire.W_MIN) || n > Integer.MAX_VALUE) {
+            responderErro(event, "R deve estar entre " + Math.max(1, Wire.W_MIN) + " e " + Integer.MAX_VALUE
+                + " e não pode ser inferior a W_MIN.");
             return;
         }
-
-        event.reply(
-            "`/config r` recebido: n="
-            + n
-            + " — ainda não implementado"
-        ).queue();
+        responderAsync(event, true, () -> escritaReplicada.configurarR((int) n).thenApply(r ->
+            "R alterado para **" + r + "**. Durabilidade: **" + Wire.acksParaDuravel(r) + " ACK**. "
+            + "O reconciliador vai repor ou remover cópias até ao novo valor; acompanha a convergência em /estado."));
     }
 
-    private void cmdRecuperar(
-            SlashCommandInteractionEvent event) {
-
-        int de = event.getOption("de").getAsInt();
-        int ate = event.getOption("ate").getAsInt();
-
-        if (de < 0 || ate < de) {
-
-            responderErro(
-                event,
-                "Intervalo inválido "
-                + "(`de` >= 0 e `ate` >= `de`)."
-            );
-
-            return;
+    private void cmdRecuperar(SlashCommandInteractionEvent event) {
+        var inicio = event.getOption("de");
+        var fim = event.getOption("ate");
+        if (inicio == null || fim == null) {
+            responderErro(event, "É obrigatório indicar os limites de e ate."); return;
         }
-
-        event.reply(
-            "`/recuperar` recebido: de="
-            + de
-            + ", ate="
-            + ate
-            + " — ainda não implementado"
-        ).queue();
+        long de = inicio.getAsLong(), ate = fim.getAsLong();
+        if (de < 1 || ate < de) {
+            responderErro(event, "Intervalo inválido: de deve ser >= 1 e ate deve ser >= de."); return;
+        }
+        responderAsync(event, false, () -> escritaReplicada.recuperar(de, ate)
+            .thenApply(SlashCommandListener::formatarRecuperacao));
     }
-
     private void cmdReplicaRemover(
             SlashCommandInteractionEvent event) {
 
@@ -508,36 +487,69 @@ public final class SlashCommandListener extends ListenerAdapter {
 
     static String formatarEstado(EscritaReplicada.EstadoReplicacao estado) {
         Map<String, Integer> copiasPorReplica = new HashMap<>();
-        int duraveis = 0;
-        int subreplicados = 0;
-        for (EntradaCatalogo chunk : estado.chunks()) {
-            for (String id : chunk.replicas()) copiasPorReplica.merge(id, 1, Integer::sum);
-            if (chunk.estado() == EntradaCatalogo.Estado.DURAVEL) duraveis++;
-            if (chunk.subreplicado()) subreplicados++;
-        }
-
-        StringBuilder texto = new StringBuilder("Chunks | SELADO ")
-                .append(estado.chunks().size() - duraveis)
-                .append(" | DURAVEL ").append(duraveis)
-                .append(" | SUBREPLICADO ").append(subreplicados).append('\n');
         Map<String, ReplicaRegistry.Replica> telemetria = new HashMap<>();
         for (ReplicaRegistry.Replica replica : estado.replicas()) telemetria.put(replica.id(), replica);
+        int duraveis = 0, menos = 0, exatas = 0, mais = 0;
+        for (EntradaCatalogo chunk : estado.chunks()) {
+            int copias = 0;
+            for (String id : chunk.replicas()) {
+                copiasPorReplica.merge(id, 1, Integer::sum);
+                ReplicaRegistry.Replica replica = telemetria.get(id);
+                if (replica != null && replica.estado() != HeartbeatMonitor.Estado.MORTA) copias++;
+            }
+            if (chunk.estado() == EntradaCatalogo.Estado.DURAVEL) duraveis++;
+            if (copias < estado.r()) menos++;
+            else if (copias == estado.r()) exatas++;
+            else mais++;
+        }
+        StringBuilder texto = new StringBuilder("R: ").append(estado.r()).append(" | W: ").append(estado.w())
+            .append(" | Manifesto: v").append(estado.versaoManifesto()).append('\n')
+            .append("Chunks | SELADO ").append(estado.chunks().size() - duraveis)
+            .append(" | DURAVEL ").append(duraveis).append(" | SUBREPLICADO ").append(menos).append('\n')
+            .append("Cópias não mortas | < R: ").append(menos).append(" | = R: ").append(exatas)
+            .append(" | > R: ").append(mais).append('\n')
+            .append("Reparações em curso: ").append(estado.reparacoesEmCurso()).append('\n');
         if (estado.idsRegistados().isEmpty()) return texto.append("Sem réplicas registadas.").toString();
-
         for (String id : estado.idsRegistados().stream().sorted().toList()) {
             ReplicaRegistry.Replica replica = telemetria.get(id);
             texto.append(id).append(" | ");
-            if (replica == null) {
-                texto.append("MORTA | ocupação por reportar");
-            } else {
-                texto.append(replica.estado()).append(" | ")
-                        .append(replica.usados()).append('/').append(replica.quota()).append(" bytes");
-            }
+            if (replica == null) texto.append("MORTA | ocupação por reportar");
+            else texto.append(replica.estado()).append(" | ").append(replica.usados()).append('/')
+                .append(replica.quota()).append(" bytes | chunks reportados ").append(replica.nChunks())
+                .append(" | manifesto v").append(replica.versaoManifesto());
             texto.append(" | chunks no catálogo ").append(copiasPorReplica.getOrDefault(id, 0)).append('\n');
         }
         return texto.toString();
     }
 
+    static String formatarRecuperacao(Recovery.Resultado resultado) {
+        return formatarRecuperacao(resultado, true);
+    }
+
+    private static String formatarRecuperacao(Recovery.Resultado resultado, boolean completa) {
+        StringBuilder texto = new StringBuilder(completa ? "Recuperação concluída: " : "Resultado parcial: ")
+            .append(resultado.registos().size()).append(" registos.\n");
+        if (!resultado.registos().isEmpty()) texto.append("LSN devolvidos: ")
+            .append(resultado.registos().get(0).getLsn()).append("..")
+            .append(resultado.registos().get(resultado.registos().size() - 1).getLsn()).append('\n');
+        List<String> usadas = resultado.replicasPorChunk().values().stream().distinct().sorted().toList();
+        texto.append("Réplicas usadas: ").append(usadas.isEmpty() ? "nenhuma" : String.join(", ", usadas)).append('\n');
+        texto.append("Falhas de integridade: ").append(resultado.falhasIntegridade().size()).append('\n');
+        for (Recovery.FalhaIntegridade falha : resultado.falhasIntegridade()) texto.append("- ")
+            .append(falha.replica()).append(" | chunk ").append(falha.chunkId()).append(" | ").append(falha.motivo()).append('\n');
+        for (Registo registo : resultado.registos()) texto.append("\nLSN ").append(registo.getLsn())
+            .append(" | instante ").append(registo.getInstante()).append(" | autor ").append(registo.getAutor())
+            .append(" | canal ").append(registo.getCanal()).append('\n').append(registo.getTexto()).append('\n');
+        return texto.toString();
+    }
+
+    static String formatarErro(String comando, Throwable erro) {
+        Throwable causa = causaReal(erro);
+        if (causa instanceof Recovery.RecuperacaoIncompletaException incompleta)
+            return "Recuperação incompleta. " + incompleta.getMessage() + "\n\n" + formatarRecuperacao(incompleta.parcial(), false);
+        if (causa instanceof IllegalArgumentException) return causa.getMessage();
+        return "Não foi possível concluir /" + comando + ".";
+    }
     private static String validadeToken() {
         long minuto = TimeUnit.MINUTES.toMillis(1);
         return Wire.TOKEN_VALIDADE_MS % minuto == 0
@@ -547,24 +559,31 @@ public final class SlashCommandListener extends ListenerAdapter {
     private void responderAsync(SlashCommandInteractionEvent event, boolean efemera,
                                 Supplier<CompletableFuture<String>> operacao) {
         String comando = event.getName();
-        event.deferReply(efemera).queue(hook -> operacao.get().whenComplete((resposta, erro) -> {
-            if (erro != null) {
-                System.err.println("Falha em /" + comando + " " + causaReal(erro).getClass().getSimpleName());
-                enviarResposta(hook, "Não foi possível concluir /" + comando + ".", comando);
-                return;
-            }
-            enviarResposta(hook, resposta, comando);
-        }), erro -> System.err.println("Falha ao reconhecer /" + comando));
+        event.deferReply(efemera).queue(hook -> {
+            CompletableFuture<String> futuro;
+            try { futuro = operacao.get(); }
+            catch (RuntimeException e) { futuro = CompletableFuture.failedFuture(e); }
+            futuro.whenComplete((resposta, erro) -> {
+                if (erro != null) {
+                    System.err.println("Falha em /" + comando + " " + causaReal(erro).getClass().getSimpleName());
+                    enviarResposta(hook, formatarErro(comando, erro), comando);
+                } else enviarResposta(hook, resposta, comando);
+            });
+        }, erro -> System.err.println("Falha ao reconhecer /" + comando));
     }
 
-    private static void enviarResposta(InteractionHook hook, String texto, String comando) {
+    static void enviarResposta(InteractionHook hook, String texto, String comando) {
+        String nome = switch (comando) {
+            case "recuperar" -> "registos-recuperados.txt";
+            case "estado" -> "estado-replicacao.txt";
+            default -> comando + ".txt";
+        };
         var mensagem = texto.length() <= Message.MAX_CONTENT_LENGTH
-                ? hook.sendMessage(texto)
-                : hook.sendFiles(FileUpload.fromData(texto.getBytes(StandardCharsets.UTF_8), "estado-replicacao.txt"));
-        mensagem.setAllowedMentions(List.of()).queue(ignorado -> { },
-                erro -> System.err.println("Falha ao enviar a resposta de /" + comando));
+            ? hook.sendMessage(texto)
+            : hook.sendFiles(FileUpload.fromData(texto.getBytes(StandardCharsets.UTF_8), nome));
+        mensagem.setAllowedMentions(List.of()).queue(ignorado -> {},
+            erro -> System.err.println("Falha ao enviar a resposta de /" + comando));
     }
-
     private void cmdRajada(
             SlashCommandInteractionEvent event) {
 

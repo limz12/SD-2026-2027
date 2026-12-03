@@ -54,12 +54,17 @@ public final class RegistoService implements AutoCloseable {
 
     RegistoService(RegistoLog registoLog, MasterKey masterKey, java.nio.file.Path dados,
                    Consumer<ChunkSelado> aoSelar) throws IOException {
+        this(registoLog, masterKey, dados, aoSelar, java.util.List.of());
+    }
+
+    RegistoService(RegistoLog registoLog, MasterKey masterKey, java.nio.file.Path dados,
+                   Consumer<ChunkSelado> aoSelar, java.util.List<ChunkSelado> conhecidos) throws IOException {
         this.registoLog = Objects.requireNonNull(
             registoLog,
             "RegistoLog é obrigatória."
         );
         byte[] chave = masterKey.getBytes();
-        try { this.arquivo = new ArquivoLocal(registoLog, chave, dados, aoSelar); }
+        try { this.arquivo = new ArquivoLocal(registoLog, chave, dados, aoSelar, conhecidos); }
         finally { java.util.Arrays.fill(chave, (byte) 0); }
 
         /*

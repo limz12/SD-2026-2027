@@ -328,6 +328,12 @@ public final class PubSubHub extends WebSocketServer {
                 throw new ProtocoloInvalido("Tópico de publicação não autorizado");
             }
             ChaveRegistada autorizacao = sessao.autorizacao;
+            MensagemWire corpo = descodificar(mensagem.campos().get(1));
+            try {
+                corpo.validarPublicacaoReplica(sessao.id);
+            } catch (IllegalArgumentException e) {
+                throw new ProtocoloInvalido(e.getMessage());
+            }
             return new Publicacao(sessao.id, mensagem.campos().get(1), () -> !autorizacao.revogada);
         }
         throw new ProtocoloInvalido("A ligação autenticada aceita apenas SUB ou PUB");
