@@ -1,6 +1,10 @@
 package tpf;
 
 import java.io.IOException;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -19,6 +23,7 @@ import tpf.EntradaCatalogo.Estado;
 public final class Catalog {
     private final Path ficheiro;
     private final Map<String, EntradaCatalogo> entradas = new LinkedHashMap<>();
+    private int r = Wire.R;
 
     public Catalog(Path pastaDados) throws IOException {
         ficheiro = pastaDados.toAbsolutePath().resolve("catalogo.txt");
@@ -60,6 +65,110 @@ public final class Catalog {
 
     public synchronized void gravarAtomico() throws IOException {
         gravarAtomico(entradas);
+    }
+
+    public synchronized void definirR(int novoR) throws IOException {
+        if (novoR <= 0) throw new IllegalArgumentException("R deve ser positivo");
+        r = novoR;
+        Map<String, EntradaCatalogo> atualizadas = new LinkedHashMap<>();
+        for (EntradaCatalogo entrada : entradas.values()) {
+            Estado estado = entrada.replicas().size() >= Math.max(Wire.W_MIN, r / 2 + 1)
+                    ? Estado.DURAVEL : Estado.SELADO;
+            atualizadas.put(entrada.chunk().id(), new EntradaCatalogo(entrada.chunk(), entrada.replicas(), estado));
+        }
+        gravarAtomico(atualizadas);
+        entradas.clear();
+        entradas.putAll(atualizadas);
+    }
+
+    public int r() { return r; }
+
+    public synchronized void adicionarReplica(String chunkId, String replica) throws IOException {
+        validarReplica(replica);
+        EntradaCatalogo atual = entradas.get(chunkId);
+        if (atual == null) throw new IOException("Chunk desconhecido no catálogo: " + chunkId);
+        if (atual.replicas().contains(replica)) return;
+        Set<String> copias = new HashSet<>(atual.replicas());
+        copias.add(replica);
+        Estado estado = copias.size() >= Math.max(Wire.W_MIN, r / 2 + 1) ? Estado.DURAVEL : Estado.SELADO;
+        guardarAlteracao(new EntradaCatalogo(atual.chunk(), copias, estado));
+    }
+
+    public synchronized void removerReplica(String chunkId, String replica) throws IOException {
+        EntradaCatalogo atual = entradas.get(chunkId);
+        if (atual == null) return;
+        if (!atual.replicas().contains(replica)) return;
+        Set<String> copias = new HashSet<>(atual.replicas());
+        copias.remove(replica);
+        Estado estado = copias.size() >= Math.max(Wire.W_MIN, r / 2 + 1) ? Estado.DURAVEL : Estado.SELADO;
+        guardarAlteracao(new EntradaCatalogo(atual.chunk(), copias, estado));
+    }
+
+    public synchronized List<EntradaCatalogo> chunksEntre(long lsnDe, long lsnAte) {
+        return entradas.values().stream()
+                .filter(e -> e.chunk().lsnAte() >= lsnDe && e.chunk().lsnDe() <= lsnAte)
+                .sorted(Comparator.comparingLong(e -> e.chunk().lsnDe()))
+                .toList();
+    }
+
+    public synchronized int copiasNaoMortas(String chunkId, ReplicaRegistry registry) {
+        EntradaCatalogo entrada = entradas.get(chunkId);
+        if (entrada == null) return 0;
+        Set<String> mortas = new HashSet<>();
+        for (ReplicaRegistry.Replica replica : registry.snapshot()) {
+            if (replica.estado() == tpf.HeartbeatMonitor.Estado.MORTA) mortas.add(replica.id());
+        }
+        int n = 0;
+        for (String id : entrada.replicas()) if (!mortas.contains(id)) n++;
+        return n;
+    }
+
+    public synchronized byte[] paraManifesto() throws IOException {
+        try (ByteArrayOutputStream out = new ByteArrayOutputStream();
+             DataOutputStream data = new DataOutputStream(out)) {
+            data.writeUTF("TPF-CATALOG-1");
+            data.writeInt(entradas.size());
+            for (EntradaCatalogo entrada : porLsn(entradas)) {
+                ChunkSelado chunk = entrada.chunk();
+                data.writeUTF(chunk.id());
+                data.writeLong(chunk.lsnDe());
+                data.writeLong(chunk.lsnAte());
+                data.writeLong(chunk.tamanho());
+                List<String> replicas = entrada.replicas().stream().sorted().toList();
+                data.writeInt(replicas.size());
+                for (String id : replicas) data.writeUTF(id);
+            }
+            data.flush();
+            return out.toByteArray();
+        }
+    }
+
+    public synchronized void deManifesto(byte[] dados) throws IOException {
+        Map<String, EntradaCatalogo> reconstruido = new LinkedHashMap<>();
+        try (DataInputStream data = new DataInputStream(new ByteArrayInputStream(dados))) {
+            if (!"TPF-CATALOG-1".equals(data.readUTF())) throw new IOException("Formato de manifesto inválido");
+            int count = data.readInt();
+            if (count < 0) throw new IOException("Contagem de catálogo inválida");
+            for (int i = 0; i < count; i++) {
+                String id = data.readUTF();
+                long de = data.readLong(), ate = data.readLong(), tamanho = data.readLong();
+                int n = data.readInt();
+                if (n < 0) throw new IOException("Contagem de réplicas inválida");
+                Set<String> replicas = new HashSet<>();
+                for (int j = 0; j < n; j++) replicas.add(data.readUTF());
+                ChunkSelado chunk = new ChunkSelado(id, de, ate, tamanho);
+                Estado estado = replicas.size() >= Math.max(Wire.W_MIN, r / 2 + 1)
+                        ? Estado.DURAVEL : Estado.SELADO;
+                if (reconstruido.put(id, new EntradaCatalogo(chunk, replicas, estado)) != null)
+                    throw new IOException("Chunk repetido no manifesto");
+            }
+            if (data.available() != 0) throw new IOException("Dados extra no manifesto");
+        } catch (java.io.EOFException | java.io.UTFDataFormatException e) {
+            throw new IOException("Manifesto truncado ou inválido", e);
+        }
+        gravarAtomico(reconstruido);
+        entradas.clear();
+        entradas.putAll(reconstruido);
     }
 
     private void guardarAlteracao(EntradaCatalogo entrada) throws IOException {

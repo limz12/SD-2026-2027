@@ -15,9 +15,11 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
 import java.security.Signature;
 import java.time.Duration;
 import java.util.Base64;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -137,7 +139,11 @@ public final class ReplicaService {
                         registar("ERRO", "WebSocket terminou com código " + sessao.codigoFecho);
                     }
                 } catch (ExecutionException e) {
-                    registar("ERRO", "Ligação WebSocket: " + e.getCause().getClass().getSimpleName());
+                    Throwable causa = e.getCause() == null ? e : e.getCause();
+                    String detalhe = causa.getMessage();
+                    if (detalhe != null) detalhe = detalhe.replace('\r', ' ').replace('\n', ' ');
+                    registar("ERRO", "Ligação WebSocket: " + causa.getClass().getSimpleName()
+                            + (detalhe == null || detalhe.isBlank() ? "" : " - " + detalhe));
                 } catch (TimeoutException e) {
                     registar("ERRO", "Tempo de autenticação WebSocket esgotado");
                 } finally {
@@ -292,6 +298,18 @@ public final class ReplicaService {
                 }
             } else if (mensagem.tipo() == Tipo.STORE) {
                 guardar(socket, mensagem.campos());
+            } else if (mensagem.tipo() == Tipo.FETCH) {
+                fetch(socket, mensagem.campos());
+            } else if (mensagem.tipo() == Tipo.DELETE) {
+                apagar(socket, mensagem.campos());
+            } else if (mensagem.tipo() == Tipo.MANIFESTO) {
+                receberManifesto(mensagem.campos());
+            } else if (mensagem.tipo() == Tipo.MANIFESTO_Q) {
+                responderManifesto(socket, mensagem.campos());
+            } else if (mensagem.tipo() == Tipo.INVENTARIO_Q) {
+                responderInventario(socket, mensagem.campos());
+            } else if (mensagem.tipo() == Tipo.POSSE_Q) {
+                responderPosse(socket, mensagem.campos());
             } else {
                 registar("ERRO", "Mensagem inesperada do hub: " + mensagem.tipo());
             }
@@ -312,7 +330,8 @@ public final class ReplicaService {
             confirmada = true;
             enviar(socket, Tipo.SUB, Wire.topicReplica(id));
             enviar(socket, Tipo.SUB, Wire.TOPICO_CTL);
-            publicar(socket, Tipo.INVENTARIO, id, String.join(",", armazem.inventario()));
+            publicar(socket, Tipo.INVENTARIO, id, "liga",
+                    Integer.toString(armazem.inventario().size()), String.join(",", armazem.inventario()));
             enviarHeartbeat(socket);
             heartbeat = tarefas.scheduleWithFixedDelay(() -> processar(socket, () -> enviarHeartbeat(socket)),
                     Wire.PERIODO_HB_MS, Wire.PERIODO_HB_MS, TimeUnit.MILLISECONDS);
@@ -320,7 +339,72 @@ public final class ReplicaService {
         }
 
         private void enviarHeartbeat(WebSocket socket) throws InterruptedException, ExecutionException, TimeoutException {
-            publicar(socket, Tipo.HB, id, Long.toString(armazem.usados()), Long.toString(quota));
+            publicar(socket, Tipo.HB, id, Long.toString(armazem.usados()), Long.toString(quota),
+                    Integer.toString(armazem.versaoManifesto()));
+        }
+
+        private void fetch(WebSocket socket, List<String> campos)
+                throws InterruptedException, ExecutionException, TimeoutException, IOException {
+            String pedido = campos.get(0), chunkId = campos.get(1);
+            try {
+                byte[] bin = armazem.lerChunk(chunkId);
+                byte[] hdr = armazem.lerCabecalho(chunkId);
+                String[] cabecalho = new String(hdr, StandardCharsets.UTF_8).strip().split(";", -1);
+                if (cabecalho.length != 3) throw new IOException("Cabeçalho inválido");
+                publicar(socket, Tipo.DATA, id, pedido, chunkId, cabecalho[0],
+                        cabecalho[1], cabecalho[2], Base64.getEncoder().encodeToString(bin));
+            } catch (IOException e) {
+                registar("ERRO", "FETCH sem dados " + chunkId);
+            }
+        }
+
+        private void apagar(WebSocket socket, List<String> campos) throws IOException {
+            String chunkId = campos.get(0);
+            armazem.remover(chunkId);
+            registar("REMOVIDO", chunkId);
+        }
+
+        private void receberManifesto(List<String> campos) throws IOException {
+            int versao = Integer.parseInt(campos.get(0));
+            byte[] dados = Base64.getDecoder().decode(campos.get(5));
+            if (armazem.guardarManifesto(versao, campos.get(1), campos.get(2), campos.get(3),
+                    campos.get(4), dados)) registar("MANIFESTO", Integer.toString(versao));
+        }
+
+        private void responderManifesto(WebSocket socket, List<String> campos)
+                throws InterruptedException, ExecutionException, TimeoutException, IOException {
+            byte[] dados = armazem.lerManifesto();
+            if (dados == null) return;
+            String cabecalho = armazem.lerCabecalhoManifesto();
+            if (cabecalho == null) return;
+            String[] h = cabecalho.split(";", -1);
+            if (h.length != 4) throw new IOException("Cabeçalho de manifesto inválido");
+            publicar(socket, Tipo.MANIFESTO, Integer.toString(armazem.versaoManifesto()),
+                    h[0], h[1], h[2], h[3], Base64.getEncoder().encodeToString(dados));
+        }
+
+        private void responderInventario(WebSocket socket, List<String> campos)
+                throws InterruptedException, ExecutionException, TimeoutException, IOException {
+            String pedido = campos.get(0);
+            publicar(socket, Tipo.INVENTARIO, id, pedido,
+                    Integer.toString(armazem.inventario().size()),
+                    String.join(",", armazem.inventario()));
+        }
+
+        private void responderPosse(WebSocket socket, List<String> campos)
+                throws Exception {
+            String pedido = campos.get(0), chunkId = campos.get(1);
+            long inicio = Long.parseLong(campos.get(2));
+            int comprimento = Integer.parseInt(campos.get(3));
+            byte[] nonce = Base64.getDecoder().decode(campos.get(4));
+            byte[] dados = armazem.lerChunk(chunkId);
+            if (inicio < 0 || inicio > dados.length || comprimento < 0
+                    || inicio + comprimento > dados.length) throw new ProtocolException("Intervalo POSSE inválido");
+            byte[] entrada = new byte[nonce.length + comprimento];
+            System.arraycopy(nonce, 0, entrada, 0, nonce.length);
+            System.arraycopy(dados, (int) inicio, entrada, nonce.length, comprimento);
+            String resposta = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(entrada));
+            publicar(socket, Tipo.POSSE, id, pedido, resposta);
         }
 
         private void guardar(WebSocket socket, List<String> campos)

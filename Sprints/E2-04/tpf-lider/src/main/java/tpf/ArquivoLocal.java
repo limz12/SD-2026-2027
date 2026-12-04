@@ -16,6 +16,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.security.SecureRandom;
+import java.security.MessageDigest;
+import java.util.HexFormat;
 import java.util.HashSet;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -259,12 +262,39 @@ public final class ArquivoLocal implements AutoCloseable {
             escreverNovo(ficheiro(id, ".pending"), new byte[0]);
             concluirPendente(id);
             evento("SELADO", "chunkId=" + id + ";lsn=" + de + ".." + ate + ";tamanho=" + bin.length);
+            guardarDesafios(id, bin);
             Files.delete(ficheiro(id, ".pending"));
             if (prazo != null) prazo.cancel(false);
             aberto = new Chunk();
             prazo = null;
             aoSelar.accept(new ChunkSelado(id, de, ate, bin.length));
         } catch (GeneralSecurityException e) { throw new IOException("Falha criptográfica", e); }
+    }
+
+    private void guardarDesafios(String chunkId, byte[] bin) throws IOException {
+        SecureRandom random = new SecureRandom();
+        StringBuilder desafios = new StringBuilder();
+        for (int i = 0; i < Wire.DESAFIOS_POR_CHUNK; i++) {
+            int comprimento = Math.min(Wire.DESAFIO_BYTES, bin.length);
+            int inicio = bin.length == comprimento ? 0 : random.nextInt(bin.length - comprimento + 1);
+            byte[] nonce = new byte[16];
+            random.nextBytes(nonce);
+            byte[] entrada = new byte[nonce.length + comprimento];
+            System.arraycopy(nonce, 0, entrada, 0, nonce.length);
+            System.arraycopy(bin, inicio, entrada, nonce.length, comprimento);
+            try {
+                String esperado = HexFormat.of().formatHex(
+                        MessageDigest.getInstance("SHA-256").digest(entrada));
+                desafios.append(chunkId).append(';').append(inicio).append(';').append(comprimento)
+                        .append(';').append(Base64.getEncoder().encodeToString(nonce)).append(';')
+                        .append(esperado).append('\n');
+            } catch (GeneralSecurityException e) {
+                throw new IOException("Falha ao calcular desafio", e);
+            }
+        }
+        Path destino = selados.resolveSibling("desafios.txt");
+        Files.writeString(destino, desafios, StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE, StandardOpenOption.APPEND);
     }
 
     @Override public synchronized void close() throws IOException {

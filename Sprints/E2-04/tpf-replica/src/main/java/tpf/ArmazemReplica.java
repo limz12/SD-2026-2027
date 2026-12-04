@@ -7,6 +7,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
@@ -23,12 +24,17 @@ final class ArmazemReplica {
     private final Path pasta;
     private final long quota;
     private long usados;
+    private int versaoManifesto;
 
     ArmazemReplica(Path pasta, long quota) throws IOException {
         this.pasta = pasta;
         this.quota = quota;
         for (Path bin : ficheirosBin()) {
             usados = Math.addExact(usados, Files.size(bin));
+        }
+        Path versao = pasta.resolve("manifesto.version");
+        if (Files.exists(versao, LinkOption.NOFOLLOW_LINKS)) {
+            versaoManifesto = Integer.parseInt(Files.readString(versao, StandardCharsets.UTF_8).strip());
         }
     }
 
@@ -43,6 +49,65 @@ final class ArmazemReplica {
                 .filter(id -> Files.isRegularFile(pasta.resolve(id + ".hdr"), LinkOption.NOFOLLOW_LINKS))
                 .sorted().toList();
     }
+
+    int versaoManifesto() { return versaoManifesto; }
+
+    byte[] lerChunk(String id) throws IOException {
+        if (!FORMATO_ID.matcher(id).matches()) throw new ProtocolException("Identificador de chunk inválido");
+        Path bin = pasta.resolve(id + ".bin");
+        if (!Files.isRegularFile(bin, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Chunk inexistente");
+        return Files.readAllBytes(bin);
+    }
+
+    byte[] lerCabecalho(String id) throws IOException {
+        if (!FORMATO_ID.matcher(id).matches()) throw new ProtocolException("Identificador de chunk inválido");
+        Path hdr = pasta.resolve(id + ".hdr");
+        if (!Files.isRegularFile(hdr, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Cabeçalho inexistente");
+        return Files.readAllBytes(hdr);
+    }
+
+    void remover(String id) throws IOException {
+        if (!FORMATO_ID.matcher(id).matches()) throw new ProtocolException("Identificador de chunk inválido");
+        Path bin = pasta.resolve(id + ".bin");
+        Path hdr = pasta.resolve(id + ".hdr");
+        long tamanho = Files.isRegularFile(bin, LinkOption.NOFOLLOW_LINKS) ? Files.size(bin) : 0;
+        Files.deleteIfExists(hdr);
+        Files.deleteIfExists(bin);
+        usados = Math.max(0, usados - tamanho);
+    }
+
+    boolean guardarManifesto(int versao, byte[] dados) throws IOException {
+        if (versao <= versaoManifesto) return false;
+        gravarAtomico(pasta.resolve("manifesto.bin"), dados);
+        Path hdr = pasta.resolve("manifesto.hdr");
+        gravarAtomico(pasta.resolve("manifesto.version"), Integer.toString(versao).getBytes(StandardCharsets.UTF_8));
+        versaoManifesto = versao;
+        return true;
+    }
+
+    boolean guardarManifesto(int versao, String chunkId, String versaoChave, String salt,
+                             String nonce, byte[] dados) throws IOException {
+        if (versao <= versaoManifesto) return false;
+        gravarAtomico(pasta.resolve("manifesto.bin"), dados);
+        gravarAtomico(pasta.resolve("manifesto.hdr"),
+                (chunkId + ";" + versaoChave + ";" + salt + ";" + nonce).getBytes(StandardCharsets.UTF_8));
+        gravarAtomico(pasta.resolve("manifesto.version"),
+                Integer.toString(versao).getBytes(StandardCharsets.UTF_8));
+        versaoManifesto = versao;
+        return true;
+    }
+
+    byte[] lerManifesto() throws IOException {
+        Path manifesto = pasta.resolve("manifesto.bin");
+        return Files.isRegularFile(manifesto, LinkOption.NOFOLLOW_LINKS) ? Files.readAllBytes(manifesto) : null;
+    }
+
+    String lerCabecalhoManifesto() throws IOException {
+        Path hdr = pasta.resolve("manifesto.hdr");
+        return Files.isRegularFile(hdr, LinkOption.NOFOLLOW_LINKS)
+                ? Files.readString(hdr, StandardCharsets.UTF_8).strip() : null;
+    }
+
 
     Resultado guardar(String id, String hdrB64, String binB64) throws IOException {
         if (!FORMATO_ID.matcher(id).matches()) throw new ProtocolException("Identificador de chunk inválido");

@@ -147,7 +147,9 @@ public final class LeaderBot {
         RegistoLog registoLog = null;
         RegistoService registoService = null;
         EscritaReplicada escritaReplicada = null;
+        Recovery recovery = null;
         PubSubHub hub = null;
+        Reconciler reconciler = null;
 
         boolean inicializado = false;
 
@@ -193,6 +195,17 @@ public final class LeaderBot {
             registoService = new RegistoService(registoLog, masterKey, pastaDados, escritaReplicada::submeter);
             hub.arrancar();
             escritaReplicada.iniciar(hub::publish);
+            byte[] chaveRecuperacao = masterKey.getBytes();
+            try {
+                recovery = new Recovery(escritaReplicada.getCatalogo(), escritaReplicada.getReplicas(),
+                        hub, chaveRecuperacao, pastaDados);
+            } finally {
+                java.util.Arrays.fill(chaveRecuperacao, (byte) 0);
+            }
+            escritaReplicada.definirRecovery(recovery);
+            reconciler = new Reconciler(escritaReplicada.getCatalogo(), escritaReplicada.getReplicas(),
+                    hub, pastaDados, masterKey.getBytes());
+            reconciler.iniciar();
 
             System.out.println(
                 "Chave mestra inicializada."
@@ -252,6 +265,7 @@ public final class LeaderBot {
                     new SlashCommandListener(
                         registoService,
                         escritaReplicada,
+                        recovery,
                         hub,
                         guildId,
                         canalArquivoId
@@ -290,6 +304,7 @@ public final class LeaderBot {
                     registoService;
             final EscritaReplicada escritaFinal = escritaReplicada;
             final PubSubHub hubFinal = hub;
+            final Reconciler reconcilerFinal = reconciler;
 
             Runtime.getRuntime().addShutdownHook(
                 new Thread(() -> {
@@ -308,6 +323,7 @@ public final class LeaderBot {
                             e
                         );
                     } finally {
+                        if (reconcilerFinal != null) reconcilerFinal.close();
                         fecharReplicacao(escritaFinal, hubFinal);
                     }
 
@@ -401,6 +417,7 @@ public final class LeaderBot {
                         );
                     }
                 }
+                if (reconciler != null) reconciler.close();
                 fecharReplicacao(escritaReplicada, hub);
             }
         }
