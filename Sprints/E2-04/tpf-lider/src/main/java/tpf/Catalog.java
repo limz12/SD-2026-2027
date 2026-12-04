@@ -13,16 +13,145 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import tpf.HeartbeatMonitor;
+import tpf.ReplicaRegistry;
 import tpf.EntradaCatalogo.Estado;
 
 /** Catálogo local. As alterações só ficam visíveis depois da substituição atómica do ficheiro. */
 public final class Catalog {
     private final Path ficheiro;
     private final Map<String, EntradaCatalogo> entradas = new LinkedHashMap<>();
+    private int versaoManifesto = 0;
+    private final Path ficheiroVersao;
 
     public Catalog(Path pastaDados) throws IOException {
         ficheiro = pastaDados.toAbsolutePath().resolve("catalogo.txt");
+        ficheiroVersao = pastaDados.toAbsolutePath().resolve("versao-manifesto.txt");
+        carregarVersaoManifesto();
         carregar();
+    }
+
+    public synchronized byte[] paraManifesto() {
+        StringBuilder texto = new StringBuilder();
+        texto.append("VERSAO ").append(versaoManifesto).append('\n');
+        for (EntradaCatalogo entrada : porLsn(entradas)) {
+            ChunkSelado chunk = entrada.chunk();
+            texto.append(chunk.id()).append(';')
+                    .append(chunk.lsnDe()).append(';')
+                    .append(chunk.lsnAte()).append(';')
+                    .append(chunk.tamanho()).append(';')
+                    .append(String.join(",", entrada.replicas().stream().sorted().toList())).append(';')
+                    .append(entrada.estado()).append('\n');
+        }
+        return texto.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** Reconstrói o catálogo a partir de bytes de manifesto. */
+    public synchronized void deManifesto(byte[] dados) throws IOException {
+        String texto = new String(dados, StandardCharsets.UTF_8);
+        String[] linhas = texto.split("\n", -1);
+        Map<String, EntradaCatalogo> novas = new LinkedHashMap<>();
+        int versao = 0;
+        for (String linha : linhas) {
+            if (linha.isBlank()) continue;
+            if (linha.startsWith("VERSAO ")) {
+                versao = Integer.parseInt(linha.substring(7).trim());
+                continue;
+            }
+            String[] campos = linha.split(";", -1);
+            if (campos.length != 6) throw new IOException("Linha de manifesto inválida: " + linha);
+            ChunkSelado chunk = new ChunkSelado(campos[0], Long.parseLong(campos[1]),
+                    Long.parseLong(campos[2]), Long.parseLong(campos[3]));
+            Set<String> copias = new HashSet<>();
+            if (!campos[4].isEmpty()) {
+                for (String id : campos[4].split(",", -1)) {
+                    if (!copias.add(id)) throw new IOException("Cópia repetida no manifesto");
+                }
+            }
+            Estado estado = estadoDasCopias(copias);
+            novas.put(chunk.id(), new EntradaCatalogo(chunk, copias, estado));
+        }
+        this.versaoManifesto = versao;
+        this.entradas.clear();
+        this.entradas.putAll(novas);
+        gravarAtomico(entradas);
+        guardarVersaoManifesto();
+    }
+
+    private void carregarVersaoManifesto() throws IOException {
+        if (Files.notExists(ficheiroVersao)) return;
+        try {
+            String conteudo = Files.readString(ficheiroVersao, StandardCharsets.UTF_8).trim();
+            if (!conteudo.isEmpty()) {
+                versaoManifesto = Integer.parseInt(conteudo);
+            }
+        } catch (NumberFormatException e) {
+            throw new IOException("Versão de manifesto inválida em " + ficheiroVersao, e);
+        }
+    }
+
+    private void guardarVersaoManifesto() throws IOException {
+        Path temporario = Files.createTempFile(ficheiroVersao.getParent(), "versao-", ".tmp");
+        try {
+            Files.writeString(temporario, Integer.toString(versaoManifesto), StandardCharsets.UTF_8,
+                    StandardOpenOption.WRITE, StandardOpenOption.SYNC);
+            Files.move(temporario, ficheiroVersao, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException e) {
+            try { Files.deleteIfExists(temporario); } catch (IOException limpeza) { e.addSuppressed(limpeza); }
+            throw e;
+        }
+    }
+
+    /** Adiciona uma réplica como cópia de um chunk. */
+    public synchronized EntradaCatalogo adicionarReplica(String chunkId, String replica) throws IOException {
+        validarReplica(replica);
+        EntradaCatalogo atual = entradas.get(chunkId);
+        if (atual == null) throw new IOException("Chunk desconhecido: " + chunkId);
+        Set<String> copias = new HashSet<>(atual.replicas());
+        if (copias.contains(replica)) return atual;
+        copias.add(replica);
+        EntradaCatalogo nova = new EntradaCatalogo(atual.chunk(), copias, estadoDasCopias(copias));
+        guardarAlteracao(nova);
+        return nova;
+    }
+
+    /** Remove uma réplica das cópias de um chunk. */
+    public synchronized EntradaCatalogo removerReplica(String chunkId, String replica) throws IOException {
+        EntradaCatalogo atual = entradas.get(chunkId);
+        if (atual == null) throw new IOException("Chunk desconhecido: " + chunkId);
+        Set<String> copias = new HashSet<>(atual.replicas());
+        if (!copias.remove(replica)) return atual;
+        EntradaCatalogo nova = new EntradaCatalogo(atual.chunk(), copias, estadoDasCopias(copias));
+        guardarAlteracao(nova);
+        return nova;
+    }
+
+    /** Devolve os chunks cujo intervalo de LSN intersece [lsnDe, lsnAte]. */
+    public synchronized List<EntradaCatalogo> chunksEntre(long lsnDe, long lsnAte) {
+        return entradas.values().stream()
+                .filter(e -> e.chunk().lsnAte() >= lsnDe && e.chunk().lsnDe() <= lsnAte)
+                .sorted(Comparator.comparingLong(e -> e.chunk().lsnDe()))
+                .toList();
+    }
+
+    /** Devolve as cópias de um chunk que estão em réplicas não mortas (según o registry). */
+    public synchronized Set<String> copiasNaoMortas(String chunkId, ReplicaRegistry registry) {
+        EntradaCatalogo entrada = entradas.get(chunkId);
+        if (entrada == null) return Set.of();
+        return entrada.replicas().stream()
+                .filter(r -> registry.snapshot().stream()
+                        .anyMatch(rep -> rep.id().equals(r) && rep.estado() != HeartbeatMonitor.Estado.MORTA))
+                .collect(java.util.stream.Collectors.toSet());
+    }
+
+    /** Incrementa e devolve a próxima versão do manifesto. */
+    public synchronized int proximaVersaoManifesto() {
+        return ++versaoManifesto;
+    }
+
+    /** Devolve a versão atual do manifesto. */
+    public synchronized int versaoManifesto() {
+        return versaoManifesto;
     }
 
     public synchronized EntradaCatalogo adicionar(ChunkSelado chunk) throws IOException {

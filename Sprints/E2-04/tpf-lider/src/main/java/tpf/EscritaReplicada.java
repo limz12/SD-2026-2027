@@ -3,6 +3,7 @@ package tpf;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -22,7 +23,7 @@ import tpf.EntradaCatalogo.Estado;
 /** Processa selagens, publicações das réplicas e prazos de ACK em sequência. */
 public final class EscritaReplicada implements AutoCloseable {
     record EstadoReplicacao(Set<String> idsRegistados, List<ReplicaRegistry.Replica> replicas,
-                           List<EntradaCatalogo> chunks) { }
+                           List<EntradaCatalogo> chunks, int versaoManifesto) { }
 
     private static final class EscritaChunk {
         private EntradaCatalogo entrada;
@@ -49,6 +50,8 @@ public final class EscritaReplicada implements AutoCloseable {
     // Só a thread da fila acede às escritas em curso e ao publicador.
     private final Map<String, EscritaChunk> emCurso = new LinkedHashMap<>();
     private BiPredicate<String, String> publicar;
+    private Reconciler reconciler;
+    private Recovery recovery;
 
     public EscritaReplicada(Path pastaDados) throws IOException {
         selados = pastaDados.resolve("selados");
@@ -58,6 +61,22 @@ public final class EscritaReplicada implements AutoCloseable {
         fila = new ScheduledThreadPoolExecutor(1, tarefa -> new Thread(tarefa, "tpf-escrita-replicada"));
         fila.setRemoveOnCancelPolicy(true);
         fila.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+    }
+
+    public Catalog getCatalogo() {
+        return catalogo;
+    }
+
+    public ReplicaRegistry getReplicas() {
+        return replicas;
+    }
+
+    public void setReconciler(Reconciler reconciler) {
+        this.reconciler = reconciler;
+    }
+
+    public void setRecovery(Recovery recovery) {
+        this.recovery = recovery;
     }
 
     public void iniciar(BiPredicate<String, String> publicador) {
@@ -104,6 +123,37 @@ public final class EscritaReplicada implements AutoCloseable {
                             String lista = mensagem.campos().get(1);
                             int total = lista.isBlank() ? 0 : lista.split(",", -1).length;
                             evento("INVENTARIO", idAutenticado + " " + total);
+                            if (reconciler != null) {
+                                List<String> chunkIds = lista.isBlank()
+                                        ? List.of()
+                                        : Arrays.asList(lista.split(",", -1));
+                                reconciler.onInventario(idAutenticado, chunkIds);
+                                reconciler.notificarMudancaCatalogo();
+                            }
+                        }
+                    }
+                    case DATA -> {
+                        List<String> c = mensagem.campos();
+                        if (reconciler != null) {
+                            reconciler.onData(c.get(0), c.get(1), c.get(2), c.get(3), c.get(4), c.get(5), c.get(6));
+                        }
+                        if (recovery != null) {
+                            recovery.onData(c.get(0), c.get(1), c.get(2), c.get(3), c.get(4), c.get(5), c.get(6));
+                        }
+                    }
+                    case POSSE_RESP -> {
+                        if (reconciler != null) {
+                            List<String> c = mensagem.campos();
+                            reconciler.onPosse(c.get(0), c.get(1), c.get(2));
+                        }
+                    }
+                    case MANIFESTO -> {
+                        if (recovery != null) {
+                            List<String> c = mensagem.campos();
+                            // campos: [0]=versao, [1]=chunkId, [2]=versaoChave, [3]=salt, [4]=nonce, [5]=dados
+                            // Precisamos do pedido para associar; usamos um pedido sintético
+                            recovery.onManifesto("manifesto-" + c.get(1),
+                                    Base64.getDecoder().decode(c.get(5)));
                         }
                     }
                     default -> evento("ERRO", "Mensagem inesperada de " + idAutenticado + " em tpf-lider");
@@ -119,7 +169,8 @@ public final class EscritaReplicada implements AutoCloseable {
     }
 
     CompletableFuture<EstadoReplicacao> estado(PubSubHub hub) {
-        return consultar(() -> new EstadoReplicacao(hub.idsRegistados(), replicas.snapshot(), catalogo.snapshot()));
+        return consultar(() -> new EstadoReplicacao(hub.idsRegistados(), replicas.snapshot(),
+                catalogo.snapshot(), catalogo.versaoManifesto()));
     }
 
     CompletableFuture<String> gerarToken(PubSubHub hub) {
@@ -216,7 +267,21 @@ public final class EscritaReplicada implements AutoCloseable {
             return;
         }
         EscritaChunk escrita = emCurso.get(chunk);
-        if (escrita == null || !escrita.pendentes.contains(replica)) {
+        if (escrita == null) {
+            // O chunk já não está a ser gerido pelo EscritaReplicada
+            // (pode ter sido removido após MAX_RONDAS, ou foi adicionado pelo Reconciliador).
+            // Ainda assim, adicionamos a réplica ao catálogo se não estiver lá.
+            try {
+                if (!catalogo.copias(chunk).contains(replica)) {
+                    catalogo.adicionarReplica(chunk, replica);
+                    evento("ACK", chunk + " " + replica);
+                }
+            } catch (IOException e) {
+                evento("ERRO", "Confirmação de " + chunk + " em " + replica + " " + e.getMessage());
+            }
+            return;
+        }
+        if (!escrita.pendentes.contains(replica)) {
             rejeitar(chunk, idAutenticado, "sem-STORE-pendente");
             return;
         }

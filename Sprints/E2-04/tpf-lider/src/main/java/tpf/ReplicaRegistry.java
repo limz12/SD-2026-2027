@@ -14,8 +14,8 @@ import tpf.HeartbeatMonitor.Estado;
 
 /** Coordena o estado e o espaço das réplicas sob o mesmo bloqueio. */
 public final class ReplicaRegistry {
-    public record Replica(String id, Estado estado, long quota, long usados, long reservados,
-                          long ultimoHeartbeatNanos) { }
+        public record Replica(String id, Estado estado, long quota, long usados, long reservados,
+                          long ultimoHeartbeatNanos, Integer versaoManifesto) { }
 
     private static final class RegistoReplica {
         private final HeartbeatMonitor monitor = new HeartbeatMonitor(Wire.SUSPEITA_MS, Wire.MORTA_MS);
@@ -23,6 +23,7 @@ public final class ReplicaRegistry {
         private long quota;
         private long usados;
         private long reservados;
+        private Integer versaoManifesto;
 
         private long livre() {
             long disponivel = quota - usados;
@@ -55,12 +56,16 @@ public final class ReplicaRegistry {
         long quota = Long.parseLong(mensagem.campos().get(2));
         if (usados < 0 || quota < 0) throw new IllegalArgumentException("Ocupação ou quota inválida");
 
+        Integer versaoManifesto = null;
+        if (mensagem.campos().size() > 3) {
+            versaoManifesto = Integer.parseInt(mensagem.campos().get(3));
+        }
+
         RegistoReplica replica = replicas.computeIfAbsent(idAutenticado, ignorada -> new RegistoReplica());
         Estado anterior = replica.monitor.estado();
-        // O transporte entrega por ordem os ACK e os HB desta ligação. O HB substitui
-        // a estimativa de ocupação, mas deixa intactas as reservas de outros chunks.
         replica.usados = usados;
         replica.quota = quota;
+        replica.versaoManifesto = versaoManifesto;   // <-- guardar
         replica.monitor.onHeartbeat(relogioNanos.getAsLong());
         registarTransicao(idAutenticado, anterior, replica.monitor.estado());
     }
@@ -120,7 +125,7 @@ public final class ReplicaRegistry {
         return replicas.entrySet().stream().map(entrada -> {
             RegistoReplica replica = entrada.getValue();
             return new Replica(entrada.getKey(), replica.monitor.estado(), replica.quota, replica.usados,
-                    replica.reservados, replica.monitor.ultimoHeartbeatNanos());
+                    replica.reservados, replica.monitor.ultimoHeartbeatNanos(), replica.versaoManifesto);
         }).toList();
     }
 

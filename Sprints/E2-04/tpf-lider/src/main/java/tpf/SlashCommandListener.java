@@ -36,6 +36,7 @@ public final class SlashCommandListener extends ListenerAdapter {
     private final RegistoService registoService;
     private final EscritaReplicada escritaReplicada;
     private final PubSubHub hub;
+    private final Recovery recovery;
     private final String guildId;
     private final String canalArquivoId;
 
@@ -43,6 +44,7 @@ public final class SlashCommandListener extends ListenerAdapter {
             RegistoService registoService,
             EscritaReplicada escritaReplicada,
             PubSubHub hub,
+            Recovery recovery,
             String guildId,
             String canalArquivoId) {
 
@@ -57,6 +59,7 @@ public final class SlashCommandListener extends ListenerAdapter {
         );
         this.escritaReplicada = Objects.requireNonNull(escritaReplicada);
         this.hub = Objects.requireNonNull(hub);
+        this.recovery = Objects.requireNonNull(recovery, "Recovery é obrigatório.");
 
         this.canalArquivoId = Objects.requireNonNull(
             canalArquivoId,
@@ -256,7 +259,6 @@ public final class SlashCommandListener extends ListenerAdapter {
                 event,
                 "É obrigatório indicar o texto."
             );
-
             return;
         }
 
@@ -452,10 +454,16 @@ public final class SlashCommandListener extends ListenerAdapter {
             return;
         }
 
+            try {
+            Wire.setR(n);
+        } catch (IllegalArgumentException e) {
+            responderErro(event, e.getMessage());
+            return;
+        }
+
         event.reply(
-            "`/config r` recebido: n="
-            + n
-            + " — ainda não implementado"
+            "`/config r` atualizado para r=" + n
+            + ". O reconciliador vai convergir para o novo valor."
         ).queue();
     }
 
@@ -476,13 +484,24 @@ public final class SlashCommandListener extends ListenerAdapter {
             return;
         }
 
-        event.reply(
-            "`/recuperar` recebido: de="
-            + de
-            + ", ate="
-            + ate
-            + " — ainda não implementado"
-        ).queue();
+        responderAsync(event, false, () -> {
+            List<Registo> registos = recovery.recuperar(de, ate);
+            if (registos.isEmpty()) {
+                return CompletableFuture.completedFuture(
+                    "Nenhum registo encontrado no intervalo LSN " + de + ".." + ate + "."
+                );
+            }
+            StringBuilder texto = new StringBuilder();
+            texto.append("Registos LSN ").append(de).append("..").append(ate).append(": ").append(registos.size()).append("\n");
+            for (Registo r : registos) {
+                texto.append("LSN ").append(r.getLsn())
+                    .append(" | autor=").append(r.getAutor())
+                    .append(" | canal=").append(r.getCanal())
+                    .append(" | texto=").append(r.getTexto())
+                    .append("\n");
+            }
+            return CompletableFuture.completedFuture(texto.toString());
+        });
     }
 
     private void cmdReplicaRemover(
@@ -510,16 +529,27 @@ public final class SlashCommandListener extends ListenerAdapter {
         Map<String, Integer> copiasPorReplica = new HashMap<>();
         int duraveis = 0;
         int subreplicados = 0;
+        int menosR = 0;
+        int exatamenteR = 0;
+        int maisR = 0;
         for (EntradaCatalogo chunk : estado.chunks()) {
+            int n = chunk.replicas().size();
             for (String id : chunk.replicas()) copiasPorReplica.merge(id, 1, Integer::sum);
             if (chunk.estado() == EntradaCatalogo.Estado.DURAVEL) duraveis++;
             if (chunk.subreplicado()) subreplicados++;
+            if (n < Wire.R) menosR++;
+            else if (n == Wire.R) exatamenteR++;
+            else maisR++;
         }
 
         StringBuilder texto = new StringBuilder("Chunks | SELADO ")
                 .append(estado.chunks().size() - duraveis)
                 .append(" | DURAVEL ").append(duraveis)
-                .append(" | SUBREPLICADO ").append(subreplicados).append('\n');
+                .append(" | SUBREPLICADO ").append(subreplicados)
+                .append(" | <R ").append(menosR)
+                .append(" | =R ").append(exatamenteR)
+                .append(" | >R ").append(maisR)
+                .append(" | versaoManifesto ").append(estado.versaoManifesto()).append('\n');
         Map<String, ReplicaRegistry.Replica> telemetria = new HashMap<>();
         for (ReplicaRegistry.Replica replica : estado.replicas()) telemetria.put(replica.id(), replica);
         if (estado.idsRegistados().isEmpty()) return texto.append("Sem réplicas registadas.").toString();

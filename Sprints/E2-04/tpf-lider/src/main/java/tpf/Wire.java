@@ -18,15 +18,29 @@ public final class Wire {
     public static final long SUSPEITA_MS = lerLong("tpf.suspeita", 6000, 1, Long.MAX_VALUE);
     public static final long MORTA_MS = lerLong("tpf.morta", 10000, 1, Long.MAX_VALUE);
     public static final long TOKEN_VALIDADE_MS = lerLong("tpf.tokenValidade", 600000, 1, Long.MAX_VALUE);
-    public static final int R = lerInteiroPositivo("tpf.r", 3);
+    public static int R = lerInteiroPositivo("tpf.r", 3);
     public static final int W_MIN = lerInteiroPositivo("tpf.wMin", 2);
+
+    /** Altera R em tempo de execução. O reconciliador converge para o novo valor. */
+    public static void setR(int n) {
+        if (n < 0) throw new IllegalArgumentException("tpf.r deve ser >= 0");
+        if (n < W_MIN) throw new IllegalArgumentException("tpf.r (" + n + ") não pode ser inferior a tpf.wMin (" + W_MIN + ")");
+        R = n;
+    }
     public static final long ACK_TIMEOUT_MS = lerLong("tpf.ackTimeout", 4000, 1, Long.MAX_VALUE);
     public static final int MAX_RONDAS = lerInteiroPositivo("tpf.maxRondas", 3);
     public static final long MARGEM_BYTES = lerLong("tpf.margem", 65536, 0, Long.MAX_VALUE);
     public static final double ALFA = lerAlfa();
     public static final long BACKOFF_MIN_MS = lerLong("tpf.backoffMin", 1000, 1, Long.MAX_VALUE);
     public static final long BACKOFF_MAX_MS = lerLong("tpf.backoffMax", 30000, 1, Long.MAX_VALUE);
+    public static final long RECONCILIACAO_MS = lerLong("tpf.reconciliacao", 5000, 1, Long.MAX_VALUE);
+    public static final long MANIFESTO_MS = lerLong("tpf.manifesto", 10000, 1, Long.MAX_VALUE);
+    public static final long ESPERA_MANIFESTO_MS = lerLong("tpf.esperaManifesto", 10000, 1, Long.MAX_VALUE);
+    public static final int REPARACOES_POR_RONDA = lerInteiroPositivo("tpf.reparacoes", 20);
 
+    // Desafios de posse: constantes fixas, não propriedades JVM
+    public static final int DESAFIOS_POR_CHUNK = 8;
+    public static final int DESAFIO_BYTES = 1024;
     public static final String TOPICO_LIDER = "tpf-lider";
     public static final String TOPICO_CTL = "tpf-ctl";
 

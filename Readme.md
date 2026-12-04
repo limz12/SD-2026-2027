@@ -272,3 +272,11 @@ Na página do teu fork no GitHub, clica em **Sync fork** → **Update branch**. 
 4. ✅ Fazer **push antes da aula** — o PR tem de estar aberto no momento da apresentação.
 5. ❌ Nunca fazer `git push --force` para a `master`.
 6. ❌ Não submeter binários, executáveis nem pastas de configuração do IDE.
+
+---
+
+## 8. Justificação de parâmetros (Sprint E2-04)
+
+**`tpf.manifesto` = 10000 ms (10 s)**
+
+O manifesto é publicado a cada 10 s, superior ao período de reconciliação (5 s), para dar tempo ao `Reconciler` de ajustar as cópias entre rondas. Valores muito pequenos enviariam o catálogo completo cifrado a todas as réplicas com demasiada frequência, desperdiçando banda e CPU.

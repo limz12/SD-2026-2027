@@ -1,5 +1,7 @@
 package tpf;
 
+import java.security.MessageDigest;
+import java.util.HexFormat;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.ProtocolException;
@@ -13,6 +15,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.security.GeneralSecurityException;
 import java.security.Signature;
@@ -39,19 +42,25 @@ public final class ReplicaService {
     private final String id;
     private final URI url;
     private final long quota;
+    private final Path pasta;
     private final Path eventos;
     private final IdentidadeReplica identidade;
     private final ArmazemReplica armazem;
     // O armazenamento, os ACK e os HB correm na mesma fila e mantêm a ordem de envio.
     private final ScheduledExecutorService tarefas = Executors.newSingleThreadScheduledExecutor();
 
+    private final Path ficheiroManifesto;
+    private int versaoManifestoGuardada = 0;
+
     ReplicaService(String id, URI url, long quota, Path pasta)
             throws IOException, GeneralSecurityException {
         this.id = id;
         this.url = url;
         this.quota = quota;
+        this.pasta = pasta;
         eventos = pasta.resolveSibling("eventos-" + id + ".txt");
         identidade = IdentidadeReplica.abrir(pasta);
+        ficheiroManifesto = pasta.resolve("manifesto.bin");
         armazem = new ArmazemReplica(pasta, quota);
     }
 
@@ -183,6 +192,9 @@ public final class ReplicaService {
         private volatile int codigoFecho;
         private ScheduledFuture<?> heartbeat;
 
+        private int versaoManifestoGuardada = 0;
+        private final Path ficheiroManifesto = ReplicaService.this.ficheiroManifesto;
+
         private Sessao(String token) {
             this.token = token;
         }
@@ -292,9 +304,22 @@ public final class ReplicaService {
                 }
             } else if (mensagem.tipo() == Tipo.STORE) {
                 guardar(socket, mensagem.campos());
-            } else {
+            } else if (mensagem.tipo() == Tipo.FETCH) {
+                tratarFetch(socket, mensagem.campos());
+            } else if (mensagem.tipo() == Tipo.DELETE) {
+                tratarDelete(socket, mensagem.campos());
+            } else if (mensagem.tipo() == Tipo.MANIFESTO) {
+                tratarManifesto(socket, mensagem.campos());
+            } else if (mensagem.tipo() == Tipo.MANIFESTO_QUERY) {
+                tratarManifestoQuery(socket, mensagem.campos());
+            } else if (mensagem.tipo() == Tipo.INVENTARIO_QUERY) {
+                tratarInventarioQuery(socket, mensagem.campos());
+            } else if (mensagem.tipo() == Tipo.POSSE_QUERY) {
+                tratarPosseQuery(socket, mensagem.campos());
+            }else {
                 registar("ERRO", "Mensagem inesperada do hub: " + mensagem.tipo());
             }
+
         }
 
         private void autenticar(WebSocket socket, String nonce) throws Exception {
@@ -320,7 +345,8 @@ public final class ReplicaService {
         }
 
         private void enviarHeartbeat(WebSocket socket) throws InterruptedException, ExecutionException, TimeoutException {
-            publicar(socket, Tipo.HB, id, Long.toString(armazem.usados()), Long.toString(quota));
+            publicar(socket, Tipo.HB, id, Long.toString(armazem.usados()), Long.toString(quota),
+                Integer.toString(versaoManifestoGuardada));
         }
 
         private void guardar(WebSocket socket, List<String> campos)
@@ -339,6 +365,130 @@ public final class ReplicaService {
             }
             registar("STORE", chunkId + " " + resultado);
             publicar(socket, Tipo.ACK, id, chunkId, chunkId);
+        }
+
+        private void tratarFetch(WebSocket socket, List<String> campos) throws Exception {
+            String pedido = campos.get(0);
+            String chunkId = campos.get(1);
+            Path bin = pasta.resolve(chunkId + ".bin");
+            Path hdr = pasta.resolve(chunkId + ".hdr");
+            if (!Files.isRegularFile(bin, LinkOption.NOFOLLOW_LINKS)
+                    || !Files.isRegularFile(hdr, LinkOption.NOFOLLOW_LINKS)) {
+                return; // não responder se o chunk não existir
+            }
+            byte[] dados = Files.readAllBytes(bin);
+            String[] hdrCampos = Files.readString(hdr, StandardCharsets.UTF_8).strip().split(";", -1);
+            String versaoChave = hdrCampos[0];
+            String salt = hdrCampos[1];
+            String nonce = hdrCampos[2];
+            publicar(socket, Tipo.DATA, id, pedido, chunkId, versaoChave, salt, nonce,
+                    Base64.getEncoder().encodeToString(dados));
+        }
+
+        private void tratarDelete(WebSocket socket, List<String> campos) throws Exception {
+            String chunkId = campos.get(0);
+            Path bin = pasta.resolve(chunkId + ".bin");
+            Path hdr = pasta.resolve(chunkId + ".hdr");
+            boolean apagou = false;
+            if (Files.isRegularFile(bin, LinkOption.NOFOLLOW_LINKS)) {
+                long tamanho = Files.size(bin);
+                Files.delete(bin);
+                apagou = true;
+            }
+            if (Files.isRegularFile(hdr, LinkOption.NOFOLLOW_LINKS)) {
+                Files.delete(hdr);
+                apagou = true;
+            }
+            if (apagou) {
+                registar("REMOVIDO", chunkId);
+            }
+        }
+
+        private void tratarManifesto(WebSocket socket, List<String> campos) throws Exception {
+            int versao = Integer.parseInt(campos.get(0));
+            String chunkId = campos.get(1);
+            String versaoChave = campos.get(2);
+            String salt = campos.get(3);
+            String nonce = campos.get(4);
+            String dados = campos.get(5);
+            if (versao <= versaoManifestoGuardada) {
+                return; // ignorar versões antigas ou iguais
+            }
+            byte[] conteudo = new MensagemWire(Tipo.MANIFESTO,
+                    List.of(Integer.toString(versao), chunkId, versaoChave, salt, nonce, dados)).encode()
+                    .getBytes(StandardCharsets.UTF_8);
+            Path temporario = Files.createTempFile(pasta, "manifesto-", ".tmp");
+            try {
+                Files.write(temporario, conteudo, StandardOpenOption.WRITE, StandardOpenOption.SYNC);
+                Files.move(temporario, ficheiroManifesto, StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
+                versaoManifestoGuardada = versao;
+                registar("MANIFESTO", "versao=" + versao + " chunkId=" + chunkId);
+            } catch (IOException e) {
+                try {
+                    Files.deleteIfExists(temporario);
+                } catch (IOException limpeza) {
+                    e.addSuppressed(limpeza);
+                }
+                throw e;
+            }
+        }
+
+        private void tratarManifestoQuery(WebSocket socket, List<String> campos) throws Exception {
+            String pedido = campos.get(0);
+            if (!Files.isRegularFile(ficheiroManifesto, LinkOption.NOFOLLOW_LINKS)) {
+                return; // não tem manifesto para enviar
+            }
+            byte[] conteudo = Files.readAllBytes(ficheiroManifesto);
+            String linha = new String(conteudo, StandardCharsets.UTF_8).strip();
+            String[] partes = linha.split(";", -1);
+            // formato armazenado: MANIFESTO;<versao>;<chunkId>;<versaoChave>;<salt>;<nonce>;<dados>
+            if (partes.length >= 7 && "MANIFESTO".equals(partes[0])) {
+                publicar(socket, Tipo.MANIFESTO, partes[1], partes[2], partes[3], partes[4], partes[5],
+                        partes[6]);
+            }
+        }
+
+        private void tratarInventarioQuery(WebSocket socket, List<String> campos) throws Exception {
+            String pedido = campos.get(0);
+            List<String> ids = armazem.inventario();
+            publicar(socket, Tipo.INVENTARIO_RESP, id, pedido, Integer.toString(ids.size()),
+                    String.join(",", ids));
+        }
+
+        private void tratarPosseQuery(WebSocket socket, List<String> campos) throws Exception {
+            String pedido = campos.get(0);
+            String chunkId = campos.get(1);
+            long inicio = Long.parseLong(campos.get(2));
+            long comprimento = Long.parseLong(campos.get(3));
+            String nonce = campos.get(4);
+            Path bin = pasta.resolve(chunkId + ".bin");
+            if (!Files.isRegularFile(bin, LinkOption.NOFOLLOW_LINKS)) {
+                return;
+            }
+            byte[] buffer = new byte[(int) comprimento];
+            try (FileChannel canal = FileChannel.open(bin, StandardOpenOption.READ)) {
+                int lidos = canal.read(ByteBuffer.wrap(buffer), inicio);
+                if (lidos < 0) {
+                    return;
+                }
+                byte[] bytes = java.util.Arrays.copyOf(buffer, lidos);
+                // O protocolo especifica SHA-256(nonce || bytes) com bytes crus
+                byte[] nonceBytes = Base64.getDecoder().decode(nonce);
+                byte[] desafio = new byte[nonceBytes.length + lidos];
+                System.arraycopy(nonceBytes, 0, desafio, 0, nonceBytes.length);
+                System.arraycopy(bytes, 0, desafio, nonceBytes.length, lidos);
+                String hash = sha256(desafio);
+                publicar(socket, Tipo.POSSE_RESP, id, pedido, hash);
+            }
+        }
+
+        private static String sha256(byte[] dados) {
+            try {
+                return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(dados));
+            } catch (Exception e) {
+                throw new IllegalStateException("SHA-256 indisponível", e);
+            }
         }
     }
 
