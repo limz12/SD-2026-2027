@@ -49,6 +49,8 @@ public final class EscritaReplicada implements AutoCloseable {
     // Só a thread da fila acede às escritas em curso e ao publicador.
     private final Map<String, EscritaChunk> emCurso = new LinkedHashMap<>();
     private BiPredicate<String, String> publicar;
+    private volatile Recovery recovery;
+    private volatile int r = Wire.R;
 
     public EscritaReplicada(Path pastaDados) throws IOException {
         selados = pastaDados.resolve("selados");
@@ -70,6 +72,10 @@ public final class EscritaReplicada implements AutoCloseable {
                         Wire.PERIODO_HB_MS, TimeUnit.MILLISECONDS);
             }
         });
+    }
+
+    public void definirRecovery(Recovery recovery) {
+        this.recovery = java.util.Objects.requireNonNull(recovery);
     }
 
     /** A thread de selagem só submete metadados. Catálogo, publicações e prazos usam a fila. */
@@ -97,13 +103,39 @@ public final class EscritaReplicada implements AutoCloseable {
                 switch (mensagem.tipo()) {
                     case ACK -> confirmar(idAutenticado, mensagem.campos());
                     case HB -> replicas.onHeartbeat(idAutenticado, mensagem);
+                    case DATA -> {
+                        Recovery atual = recovery;
+                        if (atual == null) {
+                            evento("ERRO", "DATA recebida antes da inicialização da recuperação");
+                        } else {
+                            atual.onData(idAutenticado, mensagem.campos());
+                        }
+                    }
+                    case POSSE -> {
+                        if (mensagem.campos().size() == 3
+                                && idAutenticado.equals(mensagem.campos().get(0))) {
+                            evento("POSSE", mensagem.campos().get(1) + " " + idAutenticado);
+                        }
+                    }
                     case INVENTARIO -> {
                         if (!idAutenticado.equals(mensagem.campos().get(0))) {
                             evento("ERRO", "INVENTARIO com identidade incompatível de " + idAutenticado);
                         } else {
-                            String lista = mensagem.campos().get(1);
+                            String lista = mensagem.campos().size() >= 4
+                                    ? mensagem.campos().get(3) : mensagem.campos().get(1);
                             int total = lista.isBlank() ? 0 : lista.split(",", -1).length;
                             evento("INVENTARIO", idAutenticado + " " + total);
+                            Set<String> conhecidos = catalogo.snapshot().stream()
+                                    .map(e -> e.chunk().id()).collect(java.util.stream.Collectors.toSet());
+                            for (String chunkId : lista.isBlank() ? List.<String>of() : List.of(lista.split(",", -1))) {
+                                try {
+                                    if (conhecidos.contains(chunkId)) catalogo.adicionarReplica(chunkId, idAutenticado);
+                                    else publicar.test(Wire.topicReplica(idAutenticado),
+                                            new MensagemWire(MensagemWire.Tipo.DELETE, List.of(chunkId)).encode());
+                                } catch (IOException e) {
+                                    evento("ERRO", "INVENTARIO " + chunkId + " " + e.getMessage());
+                                }
+                            }
                         }
                     }
                     default -> evento("ERRO", "Mensagem inesperada de " + idAutenticado + " em tpf-lider");
@@ -121,6 +153,25 @@ public final class EscritaReplicada implements AutoCloseable {
     CompletableFuture<EstadoReplicacao> estado(PubSubHub hub) {
         return consultar(() -> new EstadoReplicacao(hub.idsRegistados(), replicas.snapshot(), catalogo.snapshot()));
     }
+
+    public CompletableFuture<Boolean> definirR(int novoR) {
+        if (novoR <= 0) {
+            CompletableFuture<Boolean> erro = new CompletableFuture<>();
+            erro.completeExceptionally(new IllegalArgumentException("R deve ser positivo"));
+            return erro;
+        }
+        return consultar(() -> {
+            r = novoR;
+            catalogo.definirR(novoR);
+            evento("CONFIG", "r=" + novoR);
+            return true;
+        });
+    }
+
+    public int getR() { return r; }
+
+    public Catalog getCatalogo() { return catalogo; }
+    public ReplicaRegistry getReplicas() { return replicas; }
 
     CompletableFuture<String> gerarToken(PubSubHub hub) {
         return consultar(hub::gerarToken);
@@ -154,7 +205,7 @@ public final class EscritaReplicada implements AutoCloseable {
     private void iniciarRonda(EscritaChunk escrita) {
         if (fila.isShutdown()) return;
         String id = escrita.id();
-        int faltam = Wire.R - escrita.entrada.replicas().size();
+        int faltam = r - escrita.entrada.replicas().size();
         escrita.ronda++;
         evento("RONDA", id + " " + escrita.ronda);
         List<String> escolhidas = replicas.reserveAndChoose(id, escrita.entrada.chunk().tamanho(), faltam, escrita.tentadas);

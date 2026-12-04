@@ -12,10 +12,18 @@ public record MensagemWire(Tipo tipo, List<String> campos) {
         AUTENTICADO(1),
         SUB(1),
         PUB(2),
-        HB(3),
-        INVENTARIO(2),
+        HB(3, 4),
+        INVENTARIO(2, 4),
         STORE(3),
-        ACK(3);
+        ACK(3),
+        FETCH(2),
+        DATA(7),
+        DELETE(1),
+        MANIFESTO(6),
+        MANIFESTO_Q(1),
+        INVENTARIO_Q(1),
+        POSSE_Q(5),
+        POSSE(3);
 
         private final int numeroCampos;
         private final int numeroCamposAlternativo;
@@ -37,7 +45,7 @@ public record MensagemWire(Tipo tipo, List<String> campos) {
         }
         for (int i = 0; i < campos.size(); i++) {
             String campo = campos.get(i);
-            boolean inventarioVazio = tipo == Tipo.INVENTARIO && i == 1;
+            boolean inventarioVazio = tipo == Tipo.INVENTARIO && (i == 1 || i == 3);
             boolean mensagemPublicada = tipo == Tipo.PUB && i == 1;
             if ((campo.isBlank() && !inventarioVazio) || campo.indexOf('\r') >= 0 || campo.indexOf('\n') >= 0
                     || (campo.indexOf(';') >= 0 && !mensagemPublicada)) {
@@ -47,12 +55,19 @@ public record MensagemWire(Tipo tipo, List<String> campos) {
     }
 
     public String encode() {
-        return tipo.name() + ";" + String.join(";", campos);
+        String nome = tipo.name();
+        nome = nome.replace("MANIFESTO_Q", "MANIFESTO?");
+        nome = nome.replace("INVENTARIO_Q", "INVENTARIO?");
+        nome = nome.replace("POSSE_Q", "POSSE?");
+        return nome + ";" + String.join(";", campos);
     }
 
     public static MensagemWire decode(String linha) {
         String[] partes = linha.split(";", 2);
-        Tipo tipo = Tipo.valueOf(partes[0]);
+        String nome = partes[0].replace("MANIFESTO?", "MANIFESTO_Q")
+                .replace("INVENTARIO?", "INVENTARIO_Q")
+                .replace("POSSE?", "POSSE_Q");
+        Tipo tipo = Tipo.valueOf(nome);
         if (partes.length != 2) {
             throw new IllegalArgumentException("Mensagem sem campos: " + tipo);
         }

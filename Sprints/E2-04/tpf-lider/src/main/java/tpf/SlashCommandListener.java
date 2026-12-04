@@ -35,6 +35,7 @@ public final class SlashCommandListener extends ListenerAdapter {
 
     private final RegistoService registoService;
     private final EscritaReplicada escritaReplicada;
+    private final Recovery recovery;
     private final PubSubHub hub;
     private final String guildId;
     private final String canalArquivoId;
@@ -42,6 +43,7 @@ public final class SlashCommandListener extends ListenerAdapter {
     public SlashCommandListener(
             RegistoService registoService,
             EscritaReplicada escritaReplicada,
+            Recovery recovery,
             PubSubHub hub,
             String guildId,
             String canalArquivoId) {
@@ -56,6 +58,7 @@ public final class SlashCommandListener extends ListenerAdapter {
             "Guild ID obrigatório."
         );
         this.escritaReplicada = Objects.requireNonNull(escritaReplicada);
+        this.recovery = Objects.requireNonNull(recovery);
         this.hub = Objects.requireNonNull(hub);
 
         this.canalArquivoId = Objects.requireNonNull(
@@ -452,11 +455,8 @@ public final class SlashCommandListener extends ListenerAdapter {
             return;
         }
 
-        event.reply(
-            "`/config r` recebido: n="
-            + n
-            + " — ainda não implementado"
-        ).queue();
+        responderAsync(event, false, () -> escritaReplicada.definirR(n)
+                .thenApply(ok -> "R configurado para " + n + ". O reconciliador irá convergir."));
     }
 
     private void cmdRecuperar(
@@ -465,24 +465,46 @@ public final class SlashCommandListener extends ListenerAdapter {
         int de = event.getOption("de").getAsInt();
         int ate = event.getOption("ate").getAsInt();
 
-        if (de < 0 || ate < de) {
+        if (de <= 0 || ate < de) {
 
             responderErro(
                 event,
                 "Intervalo inválido "
-                + "(`de` >= 0 e `ate` >= `de`)."
+                + "(`de` > 0 e `ate` >= `de`)."
             );
 
             return;
         }
 
-        event.reply(
-            "`/recuperar` recebido: de="
-            + de
-            + ", ate="
-            + ate
-            + " — ainda não implementado"
-        ).queue();
+        responderAsync(event, false, () -> CompletableFuture.supplyAsync(() -> {
+            try {
+                Recovery.Resultado resultado = recovery.recuperarDetalhada(de, ate);
+                return formatarRecuperacao(de, ate, resultado);
+            } catch (java.io.IOException e) {
+                throw new CompletionException(e);
+            }
+        }));
+    }
+
+    private static String formatarRecuperacao(long de, long ate, Recovery.Resultado resultado) {
+        StringBuilder resposta = new StringBuilder("Recuperação LSN ")
+                .append(de).append("–").append(ate)
+                .append("\nRegistos recuperados: ").append(resultado.registos().size())
+                .append("\nRéplicas usadas: ")
+                .append(resultado.replicasUsadas().isEmpty() ? "nenhuma" : String.join(", ", resultado.replicasUsadas()));
+        resposta.append("\nFalhas de integridade: ")
+                .append(resultado.falhasIntegridade().isEmpty()
+                        ? "nenhuma" : String.join(", ", resultado.falhasIntegridade()));
+        resposta.append("\nLSN em falta: ")
+                .append(resultado.lsnEmFalta().isEmpty() ? "nenhum" : String.join(", ", resultado.lsnEmFalta()));
+        for (Registo registo : resultado.registos()) {
+            resposta.append("\n\nLSN ").append(registo.getLsn())
+                    .append(" | ").append(registo.getInstante())
+                    .append(" | autor ").append(registo.getAutor())
+                    .append(" | canal ").append(registo.getCanal())
+                    .append("\n").append(registo.getTexto());
+        }
+        return resposta.toString();
     }
 
     private void cmdReplicaRemover(

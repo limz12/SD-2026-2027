@@ -1,5 +1,29 @@
 # TPF Líder (`tpf-lider`)
 
+## E2-04: manutenção, manifesto e recuperação
+
+O reconciliador executa cada `tpf.reconciliacao` ms num executor próprio e, por esta ordem,
+repõe sub-replicações, remove excesso, executa um desafio de posse aleatório por ronda e publica
+o manifesto cifrado. O intervalo do manifesto usa `tpf.manifesto` (predefinição 30000 ms); foi escolhido
+como compromisso entre frescura do catálogo e tráfego de difusão.
+
+O catálogo usa um formato binário `TPF-CATALOG-1`, com cada entrada: chunkId, LSN inicial/final,
+tamanho, número de réplicas e IDs ordenados. A `paraManifesto/deManifesto` escreve e substitui
+atomicamente `catalogo.txt`. Cada manifesto é cifrado pelo mesmo `ChunkCrypto/AES-256-GCM/HKDF`
+dos chunks; o hash e a tag GCM são autenticados antes da reconstrução.
+
+`/recuperar` usa `Recovery.recuperar(de, ate)`, obtendo apenas os chunks das réplicas, verificando
+`SHA-256(dados cifrados) == chunkId` antes de abrir com GCM e filtrando por LSN.
+No Discord, executa `/recuperar` e preenche `de` e `ate` com LSNs positivos inclusivos.
+A resposta inclui os registos, réplicas consultadas, falhas de integridade e intervalos em falta;
+um timeout numa réplica faz o pedido avançar para a seguinte.
+`Recovery.recuperarTudo` escolhe o manifesto autenticado de versão máxima e ignora versões antigas
+adulteradas. Os dados ainda no chunk aberto ou selados sem ACK durável podem perder-se dentro da
+janela aproximada `SELAGEM_MS + ACK_TIMEOUT_MS`, ou seja, cerca de 9 segundos.
+
+Os desafios de posse são calculados no momento da selagem e guardados em `desafios.txt` com
+`chunkId;inicio;comprimento;nonce;esperado`. Cada nonce é usado uma única vez.
+
 ## Implementação E2-02: formato e validação
 
 ### Recuperação local após interrupção
