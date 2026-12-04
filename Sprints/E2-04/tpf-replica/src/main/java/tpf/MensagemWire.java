@@ -12,10 +12,19 @@ public record MensagemWire(Tipo tipo, List<String> campos) {
         AUTENTICADO(1),
         SUB(1),
         PUB(2),
-        HB(3),
+        HB(3, 4),   // HB;<id>;<usados>;<quota>[;<versaoManifesto>]
         INVENTARIO(2),
         STORE(3),
-        ACK(3);
+        ACK(3),
+        FETCH(2),                     // FETCH;<pedido>;<chunkId>
+        DATA(7),                      // DATA;<replica>;<pedido>;<chunkId>;<versaoChave>;<salt>;<nonce>;<dados>
+        DELETE(1),                    // DELETE;<chunkId>
+        MANIFESTO(6),                 // MANIFESTO;<versao>;<chunkId>;<versaoChave>;<salt>;<nonce>;<dados>
+        MANIFESTO_QUERY(1),           // MANIFESTO?;<pedido>
+        INVENTARIO_QUERY(1),          // INVENTARIO?;<pedido>
+        INVENTARIO_RESP(4),           // INVENTARIO;<replica>;<pedido>;<n>;<chunkId>,<chunkId>,...
+        POSSE_QUERY(5),               // POSSE?;<pedido>;<chunkId>;<inicio>;<comprimento>;<nonce>
+        POSSE_RESP(3);                // POSSE;<replica>;<pedido>;<sha256(nonce || bytes)>
 
         private final int numeroCampos;
         private final int numeroCamposAlternativo;

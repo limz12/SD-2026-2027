@@ -194,10 +194,30 @@ public final class LeaderBot {
             hub.arrancar();
             escritaReplicada.iniciar(hub::publish);
 
+            ChunkCrypto crypto = new ChunkCrypto(masterKey.getBytes());
+            Reconciler reconciler = new Reconciler(escritaReplicada.getCatalogo(), escritaReplicada.getReplicas(), hub, pastaDados, crypto, masterKey);
+            Recovery recovery = new Recovery(escritaReplicada.getCatalogo(), escritaReplicada.getReplicas(), hub, crypto, masterKey, pastaDados);
+            escritaReplicada.setReconciler(reconciler);
+            escritaReplicada.setRecovery(recovery);
+            reconciler.arrancar();
+
+            /*
+             * Recuperação total: se catalogo.txt não existe, reconstruir a partir
+             * dos manifestos e inventários das réplicas.
+             */
+            if (!Files.exists(pastaDados.resolve("catalogo.txt"))) {
+                System.out.println("Catalogo ausente. A iniciar recuperacao total...");
+                try {
+                    recovery.recuperarTudo();
+                } catch (Exception e) {
+                    System.err.println("Falha na recuperacao total: " + e.getMessage());
+                }
+            }
+
             System.out.println(
                 "Chave mestra inicializada."
             );
-
+            
             System.out.println(
                 "Último LSN recuperado: "
                 + registoService.getUltimoLsn()
@@ -253,6 +273,7 @@ public final class LeaderBot {
                         registoService,
                         escritaReplicada,
                         hub,
+                        recovery,
                         guildId,
                         canalArquivoId
                     );
@@ -290,6 +311,8 @@ public final class LeaderBot {
                     registoService;
             final EscritaReplicada escritaFinal = escritaReplicada;
             final PubSubHub hubFinal = hub;
+            final Reconciler reconcilerFinal = reconciler;
+            final Recovery recoveryFinal = recovery;
 
             Runtime.getRuntime().addShutdownHook(
                 new Thread(() -> {
@@ -309,6 +332,9 @@ public final class LeaderBot {
                         );
                     } finally {
                         fecharReplicacao(escritaFinal, hubFinal);
+                        if (reconcilerFinal != null) {
+                            reconcilerFinal.parar();
+                        }
                     }
 
                 }, "encerramento-lider")

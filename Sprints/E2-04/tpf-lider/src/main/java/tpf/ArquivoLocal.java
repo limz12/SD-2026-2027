@@ -9,7 +9,9 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.security.GeneralSecurityException;
+import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -23,6 +25,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
+
 /** Coordena a escrita durável, a selagem e a recuperação local. */
 public final class ArquivoLocal implements AutoCloseable {
     private final RegistoLog log;
@@ -33,8 +36,10 @@ public final class ArquivoLocal implements AutoCloseable {
     private Chunk aberto = new Chunk();
     private ScheduledFuture<?> prazo;
     private IOException falha;
+    private final Path desafiosFicheiro;
 
     private record ChunkRecuperado(String id, List<Registo> registos, int tamanho) { }
+   
 
     public ArquivoLocal(RegistoLog log, byte[] key, Path dados) throws IOException {
         this(log, key, dados, ignorado -> { });
@@ -45,6 +50,7 @@ public final class ArquivoLocal implements AutoCloseable {
         this.crypto = new ChunkCrypto(key);
         this.aoSelar = aoSelar;
         this.selados = dados.resolve("selados");
+        this.desafiosFicheiro = dados.resolve("desafios.txt");
         this.eventos = dados.resolve("eventos-lider.txt");
         Files.createDirectories(selados);
         try {
@@ -75,6 +81,51 @@ public final class ArquivoLocal implements AutoCloseable {
     private static String validarId(String id) throws IOException {
         if (!id.matches("[0-9a-f]{64}")) throw new IOException("Nome de chunk inválido: " + id);
         return id;
+    }
+
+    private void gerarDesafios(String chunkId, byte[] ciphertext) throws IOException, GeneralSecurityException {
+    if (ciphertext == null || ciphertext.length == 0) {
+        return;
+    }
+
+    SecureRandom secureRandom = new SecureRandom();
+    Base64.Encoder base64Encoder = Base64.getEncoder();
+    List<String> linhas = new ArrayList<>(Wire.DESAFIOS_POR_CHUNK);
+
+    // Garantir que funciona mesmo se o chunk for menor que Wire.DESAFIO_BYTES
+    int comprimento = Math.min(Wire.DESAFIO_BYTES, ciphertext.length);
+    int maxInicio = ciphertext.length - comprimento;
+
+    for (int i = 0; i < Wire.DESAFIOS_POR_CHUNK; i++) {
+        int inicio = (maxInicio > 0) ? secureRandom.nextInt(maxInicio + 1) : 0;
+
+        byte[] nonceBytes = new byte[32];
+        secureRandom.nextBytes(nonceBytes);
+        String nonce = base64Encoder.encodeToString(nonceBytes);
+
+        // Extrair o intervalo [inicio, inicio + comprimento) do ciphertext
+        byte[] fatia = Arrays.copyOfRange(ciphertext, inicio, inicio + comprimento);
+
+        // O protocolo especifica SHA-256(nonce || bytes) com bytes crus
+        byte[] desafio = new byte[nonceBytes.length + fatia.length];
+        System.arraycopy(nonceBytes, 0, desafio, 0, nonceBytes.length);
+        System.arraycopy(fatia, 0, desafio, nonceBytes.length, fatia.length);
+        String esperado = ChunkCrypto.hash(desafio);
+
+        linhas.add(String.join(";",
+                chunkId,
+                String.valueOf(inicio),
+                String.valueOf(comprimento),
+                nonce,
+                esperado));
+    }
+
+    // Garantir que a pasta pai existe e apendizar no ficheiro desafios.txt
+    if (desafiosFicheiro.getParent() != null) {
+            Files.createDirectories(desafiosFicheiro.getParent());
+        }
+    Files.write(desafiosFicheiro, linhas, StandardCharsets.UTF_8,
+        StandardOpenOption.CREATE, StandardOpenOption.APPEND);
     }
 
     /** Retoma uma publicação interrompida, sem substituir ficheiros já existentes. */
@@ -264,6 +315,9 @@ public final class ArquivoLocal implements AutoCloseable {
             aberto = new Chunk();
             prazo = null;
             aoSelar.accept(new ChunkSelado(id, de, ate, bin.length));
+            try {
+                gerarDesafios(id, bin);
+            } catch (GeneralSecurityException e) { throw new IOException("Falha ao gerar desafios", e); }
         } catch (GeneralSecurityException e) { throw new IOException("Falha criptográfica", e); }
     }
 
