@@ -86,14 +86,22 @@ public final class LeaderBot {
         return canais.get(0);
     }
 
-    /** Não gerar uma chave nova se já existirem dados que dependam da anterior. */
+    /** Deteta perda do catalogo ou uma recuperacao anterior interrompida. */
+    static boolean precisaRecuperacaoTotal(Path dados) {
+        return Files.exists(dados.resolve("recuperacao-total.pending"))
+            || (Files.exists(dados.resolve("master.key")) && Files.notExists(dados.resolve("catalogo.txt")));
+    }
+    /** Nao gerar uma chave nova se ja existirem dados ou replicas registadas. */
     static void verificarChaveAusente(Path dados) throws IOException {
         Path chave = dados.resolve("master.key");
         if (!Files.notExists(chave, LinkOption.NOFOLLOW_LINKS)) return;
         Path log = dados.resolve("registos.log");
         Path eventos = dados.resolve("eventos-lider.txt");
         Path selados = dados.resolve("selados");
-        boolean existemDados = (Files.exists(log) && Files.size(log) > 0)
+        boolean existemDados = Files.exists(dados.resolve("catalogo.txt"))
+                || Files.exists(dados.resolve("recuperacao-total.pending"))
+                || (Files.exists(dados.resolve("replicas.txt")) && Files.size(dados.resolve("replicas.txt")) > 0)
+                || (Files.exists(log) && Files.size(log) > 0)
                 || (Files.exists(eventos) && Files.size(eventos) > 0);
         if (Files.isDirectory(selados)) {
             try (var ficheiros = Files.list(selados)) { existemDados |= ficheiros.findAny().isPresent(); }
@@ -166,6 +174,7 @@ public final class LeaderBot {
              * Mantida para os passos posteriores
              * de cifra e derivação de DEKs.
              */
+            boolean recuperarTotal = precisaRecuperacaoTotal(pastaDados);
             verificarChaveAusente(pastaDados);
             MasterKey masterKey =
                     MasterKey.carregarOuCriar(
@@ -178,22 +187,25 @@ public final class LeaderBot {
              * Um ficheiro inválido impede
              * o arranque.
              */
-            registoLog = new RegistoLog(
-                pastaDados.resolve("registos.log")
-            );
-
-            /*
-             * 4. Criar o serviço comum.
-             *
-             * Ambos os listeners utilizarão
-             * esta mesma instância.
-             */
-            escritaReplicada = new EscritaReplicada(pastaDados);
+            escritaReplicada = new EscritaReplicada(pastaDados, masterKey);
+            if (!recuperarTotal) escritaReplicada.catalogo().gravarAtomico();
             hub = new PubSubHub(pastaDados, escritaReplicada::receber);
-            registoService = new RegistoService(registoLog, masterKey, pastaDados, escritaReplicada::submeter);
-            hub.arrancar();
+            if (recuperarTotal) {
+                escritaReplicada.prepararRecuperacao(hub::publish, hub.idsRegistados());
+                hub.arrancar();
+                System.out.println("A recuperar catalogo e registos a partir das replicas...");
+                try {
+                    escritaReplicada.recuperarTudo().get();
+                } catch (java.util.concurrent.ExecutionException e) {
+                    throw new IOException("Nao foi possivel concluir a recuperacao total", e.getCause());
+                }
+            }
+            // O log so e aberto/bloqueado depois da eventual substituicao atomica.
+            registoLog = new RegistoLog(pastaDados.resolve("registos.log"));
+            registoService = new RegistoService(registoLog, masterKey, pastaDados, escritaReplicada::submeter,
+                escritaReplicada.catalogo().snapshot().stream().map(EntradaCatalogo::chunk).toList());
+            if (!recuperarTotal) hub.arrancar();
             escritaReplicada.iniciar(hub::publish);
-
             System.out.println(
                 "Chave mestra inicializada."
             );

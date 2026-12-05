@@ -29,6 +29,7 @@ public final class ArquivoLocal implements AutoCloseable {
     private final ChunkCrypto crypto;
     private final Path selados, eventos;
     private final Consumer<ChunkSelado> aoSelar;
+    private final List<ChunkSelado> conhecidos;
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
     private Chunk aberto = new Chunk();
     private ScheduledFuture<?> prazo;
@@ -41,9 +42,15 @@ public final class ArquivoLocal implements AutoCloseable {
     }
 
     ArquivoLocal(RegistoLog log, byte[] key, Path dados, Consumer<ChunkSelado> aoSelar) throws IOException {
+        this(log, key, dados, aoSelar, List.of());
+    }
+
+    ArquivoLocal(RegistoLog log, byte[] key, Path dados, Consumer<ChunkSelado> aoSelar,
+                 List<ChunkSelado> conhecidos) throws IOException {
         this.log = log;
         this.crypto = new ChunkCrypto(key);
         this.aoSelar = aoSelar;
+        this.conhecidos = List.copyOf(conhecidos);
         this.selados = dados.resolve("selados");
         this.eventos = dados.resolve("eventos-lider.txt");
         Files.createDirectories(selados);
@@ -181,6 +188,16 @@ public final class ArquivoLocal implements AutoCloseable {
         if (!bins.equals(hdrs)) throw new IOException("Par .bin/.hdr incompleto; ficheiros preservados em " + selados);
         List<ChunkRecuperado> chunks = new ArrayList<>();
         for (String id : bins) chunks.add(abrirPar(id, ficheiro(id, ".bin"), ficheiro(id, ".hdr")));
+        // A recuperacao distribuida pode reconstruir o log sem repor a cache local.
+        // Os intervalos ja selados no catalogo nao devem ser cifrados outra vez.
+        for (ChunkSelado conhecido : conhecidos) {
+            if (bins.contains(conhecido.id())) continue;
+            if (conhecido.lsnAte() > logRegistos.size() || conhecido.tamanho() > Integer.MAX_VALUE)
+                throw new IOException("Catalogo incompativel com o log recuperado");
+            List<Registo> registos = List.copyOf(logRegistos.subList((int) conhecido.lsnDe() - 1,
+                (int) conhecido.lsnAte()));
+            chunks.add(new ChunkRecuperado(conhecido.id(), registos, (int) conhecido.tamanho()));
+        }
         chunks.sort(Comparator.comparingLong(c -> c.registos().get(0).getLsn()));
         int indice = 0;
         for (ChunkRecuperado chunk : chunks) {
@@ -208,6 +225,7 @@ public final class ArquivoLocal implements AutoCloseable {
             if (pendentes.contains(chunk.id())) Files.delete(ficheiro(chunk.id(), ".pending"));
         }
         for (ChunkRecuperado chunk : chunks) {
+            if (!bins.contains(chunk.id())) continue;
             List<Registo> registos = chunk.registos();
             aoSelar.accept(new ChunkSelado(chunk.id(), registos.get(0).getLsn(),
                     registos.get(registos.size() - 1).getLsn(), chunk.tamanho()));

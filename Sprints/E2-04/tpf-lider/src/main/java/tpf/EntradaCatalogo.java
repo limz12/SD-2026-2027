@@ -10,6 +10,11 @@ public record EntradaCatalogo(ChunkSelado chunk, Set<String> replicas, Estado es
     }
 
     public boolean subreplicado() {
-        return replicas.size() < Wire.R;
+        return subreplicado(Wire.R);
+    }
+
+    public boolean subreplicado(int r) {
+        if (r < 1) throw new IllegalArgumentException("R deve ser positivo");
+        return replicas.size() < r;
     }
 }

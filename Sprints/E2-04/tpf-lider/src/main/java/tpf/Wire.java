@@ -22,6 +22,12 @@ public final class Wire {
     public static final int W_MIN = lerInteiroPositivo("tpf.wMin", 2);
     public static final long ACK_TIMEOUT_MS = lerLong("tpf.ackTimeout", 4000, 1, Long.MAX_VALUE);
     public static final int MAX_RONDAS = lerInteiroPositivo("tpf.maxRondas", 3);
+    public static final long RECONCILIACAO_MS = lerLong("tpf.reconciliacao", 5000, 1, Long.MAX_VALUE);
+    public static final long MANIFESTO_MS = lerLong("tpf.manifesto", 10000, 1, Long.MAX_VALUE);
+    public static final long ESPERA_MANIFESTO_MS = lerLong("tpf.esperaManifesto", 10000, 1, Long.MAX_VALUE);
+    public static final int REPARACOES_POR_RONDA = lerInteiroPositivo("tpf.reparacoes", 20);
+    public static final int DESAFIOS_POR_CHUNK = 8;
+    public static final int DESAFIO_BYTES = 1024;
     public static final long MARGEM_BYTES = lerLong("tpf.margem", 65536, 0, Long.MAX_VALUE);
     public static final double ALFA = lerAlfa();
     public static final long BACKOFF_MIN_MS = lerLong("tpf.backoffMin", 1000, 1, Long.MAX_VALUE);
@@ -33,12 +39,25 @@ public final class Wire {
     private Wire() {
     }
 
+    public static String encode(MensagemWire.Tipo tipo, String... campos) {
+        return new MensagemWire(tipo, java.util.List.of(campos)).encode();
+    }
+
+    public static MensagemWire decode(String mensagem) {
+        return MensagemWire.decode(mensagem);
+    }
+
     public static String topicReplica(String id) {
         return "tpf-r-" + id;
     }
 
     public static int acksParaDuravel() {
-        return Math.max(W_MIN, R / 2 + 1);
+        return acksParaDuravel(R);
+    }
+
+    public static int acksParaDuravel(int r) {
+        if (r < 1 || r < W_MIN) throw new IllegalArgumentException("R deve ser >= W_MIN (" + W_MIN + ")");
+        return Math.max(W_MIN, r / 2 + 1);
     }
 
     /** Rejeita propriedades tpf.* que não pertencem a Wire nem ao processo que o usa. */

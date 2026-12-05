@@ -12,7 +12,7 @@ public class EnvConfig {
             .load();
 
     private static String pastaConfiguracao() {
-        Path aPartirDoRepositorio = Path.of("Sprints/E2-03/tpf-lider/src/main/java/tpf");
+        Path aPartirDoRepositorio = Path.of("Sprints/E2-04/tpf-lider/src/main/java/tpf");
         return Files.isDirectory(aPartirDoRepositorio)
                 ? aPartirDoRepositorio.toString()
                 : "src/main/java/tpf";
