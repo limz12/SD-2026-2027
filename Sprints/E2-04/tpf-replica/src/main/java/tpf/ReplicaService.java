@@ -53,6 +53,8 @@ public final class ReplicaService {
         eventos = pasta.resolveSibling("eventos-" + id + ".txt");
         identidade = IdentidadeReplica.abrir(pasta);
         armazem = new ArmazemReplica(pasta, quota);
+        Files.writeString(pasta.resolve("quota.txt"), Long.toString(quota), StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.SYNC);
     }
 
     public static void main(String[] args) {
@@ -290,10 +292,33 @@ public final class ReplicaService {
                     }
                     concluirAutenticacao(socket);
                 }
-            } else if (mensagem.tipo() == Tipo.STORE) {
-                guardar(socket, mensagem.campos());
             } else {
-                registar("ERRO", "Mensagem inesperada do hub: " + mensagem.tipo());
+                switch (mensagem.tipo()) {
+                    case STORE -> guardar(socket, mensagem.campos());
+                    case FETCH -> {
+                        MensagemWire dados = armazem.dados(id, mensagem.campos().get(0), mensagem.campos().get(1));
+                        if (dados != null) enviar(socket, Tipo.PUB, Wire.TOPICO_LIDER, dados.encode());
+                    }
+                    case DELETE -> {
+                        if (armazem.remover(mensagem.campos().get(0))) registar("REMOVIDO", mensagem.campos().get(0));
+                    }
+                    case MANIFESTO -> {
+                        if (armazem.guardarManifesto(mensagem)) registar("MANIFESTO", mensagem.campos().get(0));
+                    }
+                    case MANIFESTO_Q -> {
+                        MensagemWire manifesto = armazem.manifesto();
+                        if (manifesto != null) enviar(socket, Tipo.PUB, Wire.TOPICO_LIDER, manifesto.encode());
+                    }
+                    case INVENTARIO_Q -> publicar(socket, Tipo.INVENTARIO, id, mensagem.campos().get(0),
+                            Integer.toString(armazem.inventario().size()), String.join(",", armazem.inventario()));
+                    case POSSE_Q -> {
+                        List<String> campos = mensagem.campos();
+                        String hash = armazem.posse(campos.get(1), Long.parseLong(campos.get(2)),
+                                Integer.parseInt(campos.get(3)), Base64.getDecoder().decode(campos.get(4)));
+                        if (hash != null) publicar(socket, Tipo.POSSE, id, campos.get(0), hash);
+                    }
+                    default -> registar("ERRO", "Mensagem inesperada do hub: " + mensagem.tipo());
+                }
             }
         }
 
@@ -312,7 +337,8 @@ public final class ReplicaService {
             confirmada = true;
             enviar(socket, Tipo.SUB, Wire.topicReplica(id));
             enviar(socket, Tipo.SUB, Wire.TOPICO_CTL);
-            publicar(socket, Tipo.INVENTARIO, id, String.join(",", armazem.inventario()));
+            publicar(socket, Tipo.INVENTARIO, id, "ligacao", Integer.toString(armazem.inventario().size()),
+                    String.join(",", armazem.inventario()));
             enviarHeartbeat(socket);
             heartbeat = tarefas.scheduleWithFixedDelay(() -> processar(socket, () -> enviarHeartbeat(socket)),
                     Wire.PERIODO_HB_MS, Wire.PERIODO_HB_MS, TimeUnit.MILLISECONDS);
@@ -320,12 +346,14 @@ public final class ReplicaService {
         }
 
         private void enviarHeartbeat(WebSocket socket) throws InterruptedException, ExecutionException, TimeoutException {
-            publicar(socket, Tipo.HB, id, Long.toString(armazem.usados()), Long.toString(quota));
+            publicar(socket, Tipo.HB, id, Long.toString(armazem.usados()), Long.toString(quota),
+                    Long.toString(armazem.versaoManifesto()));
         }
 
         private void guardar(WebSocket socket, List<String> campos)
                 throws InterruptedException, ExecutionException, TimeoutException {
             String chunkId = campos.get(0);
+            if (Wire.FALHA == 3) publicar(socket, Tipo.ACK, id, chunkId, chunkId);
             ArmazemReplica.Resultado resultado;
             try {
                 resultado = armazem.guardar(chunkId, campos.get(1), campos.get(2));
@@ -338,7 +366,7 @@ public final class ReplicaService {
                 return;
             }
             registar("STORE", chunkId + " " + resultado);
-            publicar(socket, Tipo.ACK, id, chunkId, chunkId);
+            if (Wire.FALHA != 3) publicar(socket, Tipo.ACK, id, chunkId, chunkId);
         }
     }
 

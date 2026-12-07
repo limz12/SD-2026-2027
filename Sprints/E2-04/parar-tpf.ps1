@@ -1,0 +1,2 @@
+$ps=Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*tpf.ReplicaService*' -or $_.CommandLine -like '*tpf.LeaderBot*' -or $_.CommandLine -like '*exec-maven-plugin*' }
+$ps | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; Write-Output ('PARADO='+$_.ProcessId) }

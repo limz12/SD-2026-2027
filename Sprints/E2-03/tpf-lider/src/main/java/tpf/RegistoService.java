@@ -9,7 +9,6 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.Consumer;
 
 /**
  * Coordena a execução assíncrona dos pedidos
@@ -26,9 +25,8 @@ import java.util.function.Consumer;
  * - um registo de cada vez;
  * - sem bloqueio das threads de eventos JDA.
  *
- * A persistência local é garantida por RegistoLog,
+ * A durabilidade é garantida por RegistoLog,
  * que executa FileChannel.force(true).
- * O catálogo acompanha a durabilidade replicada.
  *
  * Este serviço não implementa chunks,
  * eventos REGISTO ou cifra.
@@ -39,6 +37,8 @@ public final class RegistoService implements AutoCloseable {
 
     private final RegistoLog registoLog;
     private final ArquivoLocal arquivo;
+    private final Replication replication;
+    public Replication replication() { return replication; }
 
     private final ThreadPoolExecutor executor;
 
@@ -49,18 +49,16 @@ public final class RegistoService implements AutoCloseable {
      * Recebe a instância única de RegistoLog.
      */
     public RegistoService(RegistoLog registoLog, MasterKey masterKey, java.nio.file.Path dados) throws IOException {
-        this(registoLog, masterKey, dados, ignorado -> { });
-    }
 
-    RegistoService(RegistoLog registoLog, MasterKey masterKey, java.nio.file.Path dados,
-                   Consumer<ChunkSelado> aoSelar) throws IOException {
         this.registoLog = Objects.requireNonNull(
             registoLog,
             "RegistoLog é obrigatória."
         );
         byte[] chave = masterKey.getBytes();
-        try { this.arquivo = new ArquivoLocal(registoLog, chave, dados, aoSelar); }
+        try { this.arquivo = new ArquivoLocal(registoLog, chave, dados); }
         finally { java.util.Arrays.fill(chave, (byte) 0); }
+        this.replication = new Replication(dados);
+        this.arquivo.setReplication(replication);
 
         /*
          * Uma única thread preserva a ordem
@@ -228,6 +226,10 @@ public final class RegistoService implements AutoCloseable {
          * a thread de escrita terminar.
          */
         try { arquivo.close(); }
-        finally { registoLog.close(); }
+        finally {
+            try { replication.close(); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IOException(e); }
+            finally { registoLog.close(); }
+        }
     }
 }

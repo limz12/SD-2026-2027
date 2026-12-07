@@ -43,13 +43,14 @@ public final class ChunkCrypto {
     public Sealed seal(byte[] padded) throws GeneralSecurityException {
         byte[] salt = new byte[32], nonce = new byte[12];
         RANDOM.nextBytes(salt); RANDOM.nextBytes(nonce);
+        if (Wire.FALHA == 6) java.util.Arrays.fill(nonce, (byte) 0);
         byte[] key = derive(salt);
         try {
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, nonce));
             cipher.updateAAD(aad(1, salt, nonce));
             byte[] ciphertext = cipher.doFinal(padded);
-            return new Sealed(hash(ciphertext), 1, salt, nonce, ciphertext);
+            return new Sealed(hash(Wire.FALHA == 2 ? padded : ciphertext), 1, salt, nonce, ciphertext);
         } finally { Arrays.fill(key, (byte) 0); }
     }
     public byte[] open(Sealed sealed) throws GeneralSecurityException {
