@@ -2,431 +2,139 @@ package tpf;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
-import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
-import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.security.Signature;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
-import java.util.TreeMap;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
-import java.util.function.BooleanSupplier;
-import java.util.function.Consumer;
-import java.util.function.LongSupplier;
-
+import java.util.function.BiConsumer;
 import org.java_websocket.WebSocket;
-import org.java_websocket.exceptions.WebsocketNotConnectedException;
-import org.java_websocket.framing.CloseFrame;
 import org.java_websocket.handshake.ClientHandshake;
 import org.java_websocket.server.WebSocketServer;
 
-/** Autentica as ligações das réplicas e encaminha as suas publicações. */
+/** Autenticação por ligação e encaminhamento pub/sub. */
 public final class PubSubHub extends WebSocketServer {
-    private enum Estado { NOVA, DESAFIADA, AUTENTICADA }
-
-    private static final class Sessao {
-        private Estado estado = Estado.NOVA;
-        private String id;
-        private Desafio desafio;
-        private ChaveRegistada autorizacao;
+    private static final SecureRandom RANDOM = new SecureRandom();
+    private record Token(long criado) { }
+    private static final class Ligacao {
+        String id, chave, nonce;
+        boolean desafiada, autenticada, novo;
     }
-
-    private static final class ChaveRegistada {
-        private final PublicKey chave;
-        private volatile boolean revogada;
-
-        private ChaveRegistada(PublicKey chave) {
-            this.chave = chave;
+    private final Map<WebSocket, Ligacao> ligacoes = new HashMap<>();
+    public final Map<WebSocket, Set<String>> subscricoes = new HashMap<>();
+    private final Map<String, Token> tokens = new HashMap<>();
+    private final Map<String, String> chaves = new HashMap<>();
+    private final Path ficheiro;
+    private final BiConsumer<String, String> mensagem;
+    private final java.util.function.Consumer<String> evento;
+    public PubSubHub(Path dados, BiConsumer<String, String> mensagem,
+            java.util.function.Consumer<String> evento) throws IOException {
+        this(dados, mensagem, evento, Wire.PORTO);
+    }
+    PubSubHub(Path dados, BiConsumer<String, String> mensagem,
+            java.util.function.Consumer<String> evento, int porto) throws IOException {
+        super(new InetSocketAddress(porto));
+        this.ficheiro = dados.resolve("replicas.txt"); this.mensagem = mensagem; this.evento = evento;
+        if (Files.exists(ficheiro)) for (String linha : Files.readAllLines(ficheiro)) {
+            String[] p = linha.split(";", -1);
+            if (p.length != 2) throw new IOException("replicas.txt inválido");
+            chaves.put(p[0], p[1]);
         }
     }
-
-    private record Desafio(String nonce, PublicKey chave, String token) { }
-    record Publicacao(String id, String mensagem, BooleanSupplier autorizada) { }
-
-    private static final class ProtocoloInvalido extends Exception {
-        private ProtocoloInvalido(String mensagem) {
-            super(mensagem);
-        }
+    public synchronized String gerarToken() {
+        byte[] bytes = new byte[32]; RANDOM.nextBytes(bytes);
+        String token = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+        tokens.put(token, new Token(System.currentTimeMillis())); return token;
     }
-
-    // O mesmo bloqueio protege as sessões, as subscrições, os tokens e o registo em disco.
-    private final Object lock = new Object();
-    private final Map<WebSocket, Sessao> ligacoes = new HashMap<>();
-    private final Map<String, Set<WebSocket>> subscricoes = new HashMap<>();
-    private final Map<String, Long> tokens = new HashMap<>();
-    private final Map<String, ChaveRegistada> replicas = new TreeMap<>();
-
-    private final Path ficheiroReplicas;
-    private final Path eventos;
-    private final Consumer<Publicacao> receberPublicacao;
-    private final LongSupplier relogioNanos;
-    private final long validadeTokenNanos = TimeUnit.MILLISECONDS.toNanos(Wire.TOKEN_VALIDADE_MS);
-    private final SecureRandom aleatorio = new SecureRandom();
-    private final CompletableFuture<Void> iniciado = new CompletableFuture<>();
-
-    PubSubHub(Path pastaDados, Consumer<Publicacao> receberPublicacao) throws IOException {
-        this(new InetSocketAddress(Wire.PORTO), pastaDados, receberPublicacao, System::nanoTime);
+    public synchronized void remover(String id) throws IOException {
+        String anterior = chaves.remove(id);
+        try { gravar(); }
+        catch (IOException e) { if (anterior != null) chaves.put(id, anterior); throw e; }
+        for (var entry : ligacoes.entrySet()) if (id.equals(entry.getValue().id)) entry.getKey().close();
     }
-
-    PubSubHub(InetSocketAddress endereco, Path pastaDados, Consumer<Publicacao> receberPublicacao,
-              LongSupplier relogioNanos) throws IOException {
-        super(endereco);
-        this.receberPublicacao = Objects.requireNonNull(receberPublicacao);
-        this.relogioNanos = Objects.requireNonNull(relogioNanos);
-        Path pasta = Files.createDirectories(pastaDados.toAbsolutePath());
-        ficheiroReplicas = pasta.resolve("replicas.txt");
-        eventos = pasta.resolve("eventos-lider.txt");
-        carregarReplicas();
-    }
-
-    /** Cria um token de uso único para a operação administrativa de registo. */
-    public String gerarToken() {
-        synchronized (lock) {
-            long agora = relogioNanos.getAsLong();
-            tokens.values().removeIf(emissao -> tokenExpirou(emissao, agora));
-            String token;
-            do {
-                token = Base64.getUrlEncoder().withoutPadding().encodeToString(bytesAleatorios());
-            } while (tokens.putIfAbsent(token, agora) != null);
-            return token;
-        }
-    }
-
-    Set<String> idsRegistados() {
-        synchronized (lock) {
-            return Set.copyOf(replicas.keySet());
-        }
-    }
-
-    boolean revogar(String id) throws IOException {
-        List<WebSocket> revogadas;
-        synchronized (lock) {
-            ChaveRegistada autorizacao = replicas.get(id);
-            if (autorizacao == null) return false;
-
-            Map<String, ChaveRegistada> atualizadas = new TreeMap<>(replicas);
-            atualizadas.remove(id);
-            gravarReplicas(atualizadas);
-            autorizacao.revogada = true;
-            replicas.remove(id);
-            revogadas = ligacoes.entrySet().stream()
-                    .filter(entrada -> id.equals(entrada.getValue().id))
-                    .map(Map.Entry::getKey).toList();
-            revogadas.forEach(this::removerLigacao);
-        }
-        for (WebSocket ligacao : revogadas) {
-            try {
-                ligacao.close(CloseFrame.POLICY_VALIDATION, "Chave da réplica revogada");
-            } catch (RuntimeException e) {
-                registarErro("Falha ao fechar ligação revogada de " + id + " " + e.getClass().getSimpleName());
-            }
-        }
-        return true;
-    }
-
-    public void arrancar() throws IOException, InterruptedException {
-        start();
+    private void gravar() throws IOException {
+        Path tmp = Files.createTempFile(ficheiro.getParent(), "replicas-", ".tmp");
         try {
-            iniciado.get(5, TimeUnit.SECONDS);
-        } catch (ExecutionException e) {
-            throw new IOException("Não foi possível iniciar o hub WebSocket", e.getCause());
-        } catch (TimeoutException e) {
-            throw new IOException("Tempo de arranque do hub WebSocket esgotado", e);
-        }
+            StringBuilder b = new StringBuilder();
+            for (var e : chaves.entrySet()) b.append(e.getKey()).append(';').append(e.getValue()).append('\n');
+            Files.writeString(tmp, b.toString());
+            Files.move(tmp, ficheiro, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } finally { Files.deleteIfExists(tmp); }
     }
-
-    /** Devolve true se a publicação foi enfileirada para pelo menos uma ligação subscrita. */
-    public boolean publish(String topico, String mensagem) {
-        boolean enviado = false;
-        synchronized (lock) {
-            for (WebSocket destino : subscricoes.getOrDefault(topico, Set.of())) {
-                if (destino.isOpen()) {
-                    try {
-                        destino.send(mensagem);
-                        enviado = true;
-                    } catch (WebsocketNotConnectedException ignored) {
-                        // A ligação pode fechar entre isOpen e send; onClose limpa a subscrição.
-                    }
+    public synchronized void publish(String topico, String corpo) {
+        for (var e : subscricoes.entrySet()) if (e.getValue().contains(topico) && e.getKey().isOpen())
+            e.getKey().send(corpo);
+    }
+    @Override public synchronized void onOpen(WebSocket conn, ClientHandshake handshake) {
+        ligacoes.put(conn, new Ligacao()); subscricoes.put(conn, new HashSet<>());
+    }
+    @Override public synchronized void onClose(WebSocket conn, int code, String reason, boolean remote) {
+        ligacoes.remove(conn); subscricoes.remove(conn);
+    }
+    private void erro(WebSocket conn, String motivo) { evento.accept("ERRO " + motivo); conn.close(); }
+    @Override public synchronized void onMessage(WebSocket conn, String texto) {
+        Ligacao l = ligacoes.get(conn);
+        if (l == null) return;
+        try {
+            String[] p = texto.split(";", -1);
+            if (!l.desafiada && p[0].equals("OLA") && (p.length == 2 || p.length == 4)
+                    && p[1].matches("[A-Za-z0-9_-]{1,64}")) {
+                l.id = p[1]; l.novo = !chaves.containsKey(l.id);
+                if (l.novo) {
+                    if (p.length != 4 || !tokens.containsKey(p[3])
+                            || System.currentTimeMillis() - tokens.get(p[3]).criado() >= Wire.TOKEN_VALIDADE_MS)
+                        throw new IllegalArgumentException("token inválido");
+                    l.chave = p[2]; l.nonce = p[3];
+                } else {
+                    if (p.length != 2) throw new IllegalArgumentException("chave divergente");
+                    l.chave = chaves.get(l.id);
                 }
+                byte[] nonce = new byte[32]; RANDOM.nextBytes(nonce);
+                l.desafiada = true;
+                conn.setAttachment(Base64.getEncoder().encodeToString(nonce));
+                conn.send("DESAFIO;" + conn.<String>getAttachment()); return;
             }
-        }
-        return enviado;
-    }
-
-    @Override
-    public void onOpen(WebSocket ligacao, ClientHandshake handshake) {
-        synchronized (lock) {
-            ligacoes.put(ligacao, new Sessao());
-        }
-    }
-
-    @Override
-    public void onMessage(WebSocket ligacao, String texto) {
-        try {
-            MensagemWire mensagem = descodificar(texto);
-            Publicacao publicacao;
-            synchronized (lock) {
-                Sessao sessao = ligacoes.get(ligacao);
-                if (sessao == null || !ligacao.isOpen()) return;
-
-                publicacao = switch (sessao.estado) {
-                    case NOVA -> {
-                        iniciarDesafio(ligacao, sessao, mensagem);
-                        yield null;
-                    }
-                    case DESAFIADA -> {
-                        verificarProva(ligacao, sessao, mensagem);
-                        yield null;
-                    }
-                    case AUTENTICADA -> encaminhar(ligacao, sessao, mensagem);
-                };
-            }
-            if (publicacao != null) {
-                receberPublicacao.accept(publicacao);
-            }
-        } catch (ProtocoloInvalido e) {
-            encerrarComErro(ligacao, CloseFrame.POLICY_VALIDATION, e.getMessage());
-        } catch (IOException e) {
-            encerrarComErro(ligacao, CloseFrame.UNEXPECTED_CONDITION, "Falha ao atualizar replicas.txt");
-        } catch (WebsocketNotConnectedException e) {
-            removerLigacao(ligacao);
-        } catch (RuntimeException e) {
-            onError(ligacao, e);
-        }
-    }
-
-    @Override
-    public void onMessage(WebSocket ligacao, ByteBuffer mensagem) {
-        encerrarComErro(ligacao, CloseFrame.POLICY_VALIDATION, "O protocolo utiliza tramas de texto");
-    }
-
-    @Override
-    public void onClose(WebSocket ligacao, int codigo, String motivo, boolean remoto) {
-        removerLigacao(ligacao);
-    }
-
-    @Override
-    public void onError(WebSocket ligacao, Exception erro) {
-        if (ligacao == null) iniciado.completeExceptionally(erro);
-        registarErro("WebSocket " + erro.getClass().getSimpleName());
-    }
-
-    @Override
-    public void onStart() {
-        iniciado.complete(null);
-    }
-
-    private static MensagemWire descodificar(String texto) throws ProtocoloInvalido {
-        try {
-            return MensagemWire.decode(texto);
-        } catch (IllegalArgumentException e) {
-            throw new ProtocoloInvalido("Mensagem WebSocket inválida");
-        }
-    }
-
-    private void iniciarDesafio(WebSocket ligacao, Sessao sessao, MensagemWire mensagem)
-            throws ProtocoloInvalido {
-        if (mensagem.tipo() != MensagemWire.Tipo.OLA) {
-            throw new ProtocoloInvalido("Esperava OLA numa ligação nova");
-        }
-        List<String> campos = mensagem.campos();
-        String id = campos.get(0);
-        if (!idValido(id)) throw new ProtocoloInvalido("Identificador de réplica inválido");
-
-        ChaveRegistada registada = replicas.get(id);
-        PublicKey chave;
-        String token = null;
-        if (campos.size() == 1) {
-            if (registada == null) throw new ProtocoloInvalido("Réplica por registar");
-            chave = registada.chave;
-        } else {
-            if (registada != null) throw new ProtocoloInvalido("Réplica já registada; usar OLA com o ID");
-            token = campos.get(2);
-            validarToken(token);
-            try {
-                chave = lerChavePublica(campos.get(1));
-            } catch (GeneralSecurityException | IllegalArgumentException e) {
-                throw new ProtocoloInvalido("Chave pública Ed25519 inválida");
-            }
-        }
-
-        String nonce = Base64.getEncoder().encodeToString(bytesAleatorios());
-        sessao.id = id;
-        sessao.desafio = new Desafio(nonce, chave, token);
-        sessao.estado = Estado.DESAFIADA;
-        ligacao.send(new MensagemWire(MensagemWire.Tipo.DESAFIO, List.of(nonce)).encode());
-    }
-
-    private void verificarProva(WebSocket ligacao, Sessao sessao, MensagemWire mensagem)
-            throws IOException, ProtocoloInvalido {
-        Desafio desafio = sessao.desafio;
-        sessao.desafio = null;
-        if (mensagem.tipo() != MensagemWire.Tipo.PROVA || desafio == null) {
-            throw new ProtocoloInvalido("Esperava PROVA para o desafio desta ligação");
-        }
-        if (!sessao.id.equals(mensagem.campos().get(0))) {
-            throw new ProtocoloInvalido("ID da PROVA difere do ID do OLA");
-        }
-
-        try {
-            byte[] assinatura = Base64.getDecoder().decode(mensagem.campos().get(1));
-            Signature verificador = Signature.getInstance("Ed25519");
-            verificador.initVerify(desafio.chave());
-            String texto = "tpf-registo|" + sessao.id + "|" + desafio.nonce();
-            verificador.update(texto.getBytes(StandardCharsets.UTF_8));
-            if (!verificador.verify(assinatura)) throw new ProtocoloInvalido("PROVA Ed25519 inválida");
-        } catch (GeneralSecurityException | IllegalArgumentException e) {
-            throw new ProtocoloInvalido("PROVA Ed25519 inválida");
-        }
-
-        if (desafio.token() != null) {
-            validarToken(desafio.token());
-            if (replicas.containsKey(sessao.id)) {
-                throw new ProtocoloInvalido("Réplica registada por outra ligação");
-            }
-            ChaveRegistada registada = new ChaveRegistada(desafio.chave());
-            Map<String, ChaveRegistada> atualizadas = new TreeMap<>(replicas);
-            atualizadas.put(sessao.id, registada);
-            gravarReplicas(atualizadas);
-            replicas.put(sessao.id, registada);
-            tokens.remove(desafio.token());
-        }
-        sessao.autorizacao = replicas.get(sessao.id);
-        sessao.estado = Estado.AUTENTICADA;
-        // Para uma identidade nova, replicas.txt já foi publicado antes desta resposta.
-        ligacao.send(new MensagemWire(MensagemWire.Tipo.AUTENTICADO, List.of(sessao.id)).encode());
-    }
-
-    private Publicacao encaminhar(WebSocket ligacao, Sessao sessao, MensagemWire mensagem)
-            throws ProtocoloInvalido {
-        if (mensagem.tipo() == MensagemWire.Tipo.SUB) {
-            String topico = mensagem.campos().get(0);
-            if (!topico.equals(Wire.TOPICO_CTL) && !topico.equals(Wire.topicReplica(sessao.id))) {
-                throw new ProtocoloInvalido("Tópico de subscrição não autorizado");
-            }
-            subscricoes.computeIfAbsent(topico, ignorado -> new HashSet<>()).add(ligacao);
-            return null;
-        }
-        if (mensagem.tipo() == MensagemWire.Tipo.PUB) {
-            if (!mensagem.campos().get(0).equals(Wire.TOPICO_LIDER)) {
-                throw new ProtocoloInvalido("Tópico de publicação não autorizado");
-            }
-            ChaveRegistada autorizacao = sessao.autorizacao;
-            return new Publicacao(sessao.id, mensagem.campos().get(1), () -> !autorizacao.revogada);
-        }
-        throw new ProtocoloInvalido("A ligação autenticada aceita apenas SUB ou PUB");
-    }
-
-    private void validarToken(String token) throws ProtocoloInvalido {
-        Long emissao = tokens.get(token);
-        if (emissao == null) throw new ProtocoloInvalido("Token desconhecido ou já utilizado");
-        if (tokenExpirou(emissao, relogioNanos.getAsLong())) {
-            tokens.remove(token);
-            throw new ProtocoloInvalido("Token expirado");
-        }
-    }
-
-    private boolean tokenExpirou(long emissao, long agora) {
-        return agora - emissao >= validadeTokenNanos;
-    }
-
-    private byte[] bytesAleatorios() {
-        byte[] bytes = new byte[32];
-        aleatorio.nextBytes(bytes);
-        return bytes;
-    }
-
-    private void carregarReplicas() throws IOException {
-        if (Files.notExists(ficheiroReplicas)) return;
-        int numero = 0;
-        for (String linha : Files.readAllLines(ficheiroReplicas, StandardCharsets.UTF_8)) {
-            numero++;
-            String[] campos = linha.split(";", -1);
-            try {
-                if (campos.length != 2 || !idValido(campos[0])) throw new IllegalArgumentException();
-                if (replicas.putIfAbsent(campos[0], new ChaveRegistada(lerChavePublica(campos[1]))) != null) {
-                    throw new IllegalArgumentException();
+            if (l.desafiada && !l.autenticada && p[0].equals("PROVA") && p.length == 3) {
+                if (!verificarProva(l, p[1], p[2], conn.getAttachment())) throw new IllegalArgumentException("prova inválida");
+                if (l.novo) {
+                    if (chaves.containsKey(l.id)) throw new IllegalArgumentException("id já registado");
+                    Token token = tokens.get(l.nonce);
+                    if (token == null || System.currentTimeMillis() - token.criado() >= Wire.TOKEN_VALIDADE_MS)
+                        throw new IllegalArgumentException("token expirado");
+                    chaves.put(l.id, l.chave);
+                    try { gravar(); }
+                    catch (IOException e) { chaves.remove(l.id); throw e; }
+                    tokens.remove(l.nonce);
                 }
-            } catch (GeneralSecurityException | IllegalArgumentException e) {
-                throw new IOException("Entrada inválida em replicas.txt na linha " + numero, e);
+                l.autenticada = true; conn.setAttachment(null); conn.send("AUTENTICADA"); return;
             }
-        }
-    }
-
-    private void gravarReplicas(Map<String, ChaveRegistada> atualizadas) throws IOException {
-        StringBuilder texto = new StringBuilder();
-        atualizadas.forEach((id, chave) -> texto.append(id).append(';')
-                .append(Base64.getEncoder().encodeToString(chave.chave.getEncoded())).append('\n'));
-
-        Path temporario = Files.createTempFile(ficheiroReplicas.getParent(), "replicas-", ".tmp");
-        try {
-            Files.writeString(temporario, texto, StandardCharsets.UTF_8, StandardOpenOption.WRITE,
-                    StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.SYNC);
-            Files.move(temporario, ficheiroReplicas, StandardCopyOption.ATOMIC_MOVE,
-                    StandardCopyOption.REPLACE_EXISTING);
-        } catch (IOException e) {
-            try {
-                Files.deleteIfExists(temporario);
-            } catch (IOException limpeza) {
-                e.addSuppressed(limpeza);
+            if (!l.autenticada) throw new IllegalArgumentException("ordem inválida");
+            if (p[0].equals("SUB") && p.length == 2 &&
+                    (p[1].equals("tpf-r-" + l.id) || p[1].equals("tpf-ctl"))) {
+                subscricoes.get(conn).add(p[1]); return;
             }
-            throw e;
-        }
+            if (texto.startsWith("PUB;tpf-lider;") && texto.length() > 14) {
+                mensagem.accept(l.id, texto.substring(14)); return;
+            }
+            throw new IllegalArgumentException("tópico ou mensagem inválida");
+        } catch (Exception e) { erro(conn, e.getMessage()); }
     }
-
-    private static PublicKey lerChavePublica(String chaveB64) throws GeneralSecurityException {
-        byte[] bytes = Base64.getDecoder().decode(chaveB64);
-        return KeyFactory.getInstance("Ed25519").generatePublic(new X509EncodedKeySpec(bytes));
+    public boolean verificarProva(Ligacao l, String id, String assinatura, String nonce) throws Exception {
+        if (!l.id.equals(id)) return false;
+        Signature sig = Signature.getInstance("Ed25519");
+        sig.initVerify(KeyFactory.getInstance("Ed25519").generatePublic(
+                new X509EncodedKeySpec(Base64.getDecoder().decode(l.chave))));
+        sig.update(("tpf-registo|" + id + "|" + nonce).getBytes(StandardCharsets.UTF_8));
+        return sig.verify(Base64.getDecoder().decode(assinatura));
     }
-
-    private static boolean idValido(String id) {
-        return !id.isBlank() && id.indexOf(';') < 0 && id.indexOf(',') < 0
-                && id.codePoints().noneMatch(Character::isISOControl);
-    }
-
-    private void encerrarComErro(WebSocket ligacao, int codigo, String motivo) {
-        removerLigacao(ligacao);
-        registarErro(motivo);
-        ligacao.close(codigo, motivo);
-    }
-
-    private void removerLigacao(WebSocket ligacao) {
-        synchronized (lock) {
-            Sessao removida = ligacoes.remove(ligacao);
-            if (removida == null || removida.estado != Estado.AUTENTICADA) return;
-            removerSubscricao(Wire.TOPICO_CTL, ligacao);
-            removerSubscricao(Wire.topicReplica(removida.id), ligacao);
-        }
-    }
-
-    private void removerSubscricao(String topico, WebSocket ligacao) {
-        Set<WebSocket> destinos = subscricoes.get(topico);
-        if (destinos != null && destinos.remove(ligacao) && destinos.isEmpty()) {
-            subscricoes.remove(topico);
-        }
-    }
-
-    private void registarErro(String motivo) {
-        try {
-            EventosLider.registar(eventos, "ERRO", motivo);
-        } catch (IOException e) {
-            System.err.println("ERRO no hub: " + motivo + " (falha ao escrever eventos-lider.txt: " + e + ")");
-        }
-    }
+    @Override public void onError(WebSocket conn, Exception ex) { evento.accept("ERRO " + ex.getMessage()); }
+    @Override public void onStart() { }
 }

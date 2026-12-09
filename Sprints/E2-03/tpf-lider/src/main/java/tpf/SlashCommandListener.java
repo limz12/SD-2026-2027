@@ -1,27 +1,20 @@
 
 package tpf;
 
-import java.nio.charset.StandardCharsets;
-import java.util.HashMap;
+import java.io.IOException;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.TimeUnit;
-import java.util.function.Supplier;
 
 import net.dv8tion.jda.api.entities.Member;
-import net.dv8tion.jda.api.entities.Message;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
 import net.dv8tion.jda.api.hooks.ListenerAdapter;
-import net.dv8tion.jda.api.interactions.InteractionHook;
 import net.dv8tion.jda.api.interactions.commands.OptionType;
 import net.dv8tion.jda.api.interactions.commands.build.CommandData;
 import net.dv8tion.jda.api.interactions.commands.build.Commands;
 import net.dv8tion.jda.api.interactions.commands.build.SubcommandData;
-import net.dv8tion.jda.api.utils.FileUpload;
 
 public final class SlashCommandListener extends ListenerAdapter {
 
@@ -34,15 +27,11 @@ public final class SlashCommandListener extends ListenerAdapter {
             );
 
     private final RegistoService registoService;
-    private final EscritaReplicada escritaReplicada;
-    private final PubSubHub hub;
     private final String guildId;
     private final String canalArquivoId;
 
     public SlashCommandListener(
             RegistoService registoService,
-            EscritaReplicada escritaReplicada,
-            PubSubHub hub,
             String guildId,
             String canalArquivoId) {
 
@@ -55,8 +44,6 @@ public final class SlashCommandListener extends ListenerAdapter {
             guildId,
             "Guild ID obrigatório."
         );
-        this.escritaReplicada = Objects.requireNonNull(escritaReplicada);
-        this.hub = Objects.requireNonNull(hub);
 
         this.canalArquivoId = Objects.requireNonNull(
             canalArquivoId,
@@ -208,8 +195,7 @@ public final class SlashCommandListener extends ListenerAdapter {
                 cmdRegistar(event);
 
             case "estado" ->
-                responderAsync(event, false, () -> escritaReplicada.estado(hub)
-                        .thenApply(SlashCommandListener::formatarEstado));
+                event.reply(registoService.replication().estado()).queue();
 
             case "config" ->
                 cmdConfig(event);
@@ -218,9 +204,7 @@ public final class SlashCommandListener extends ListenerAdapter {
                 cmdRecuperar(event);
 
             case "replica-token" ->
-                responderAsync(event, true, () -> escritaReplicada.gerarToken(hub)
-                        .thenApply(token -> "Token de uso único: `" + token + "`\n"
-                                + "Validade: " + validadeToken() + ". Partilha-o em privado com o operador da réplica."));
+                event.reply(registoService.replication().hub().gerarToken()).setEphemeral(true).queue();
 
             case "replica-remover" ->
                 cmdReplicaRemover(event);
@@ -488,8 +472,11 @@ public final class SlashCommandListener extends ListenerAdapter {
     private void cmdReplicaRemover(
             SlashCommandInteractionEvent event) {
 
-        var opcao = event.getOption("id");
-        if (opcao == null || opcao.getAsString().isBlank()) {
+        String id = event.getOption("id")
+                .getAsString()
+                .trim();
+
+        if (id.isEmpty()) {
 
             responderErro(
                 event,
@@ -499,70 +486,11 @@ public final class SlashCommandListener extends ListenerAdapter {
             return;
         }
 
-        String id = opcao.getAsString();
-        responderAsync(event, true, () -> escritaReplicada.removerReplica(hub, id)
-                .thenApply(removida -> removida
-                        ? "Autorização revogada para a réplica " + id + "."
-                        : "Réplica não registada: " + id));
-    }
-
-    static String formatarEstado(EscritaReplicada.EstadoReplicacao estado) {
-        Map<String, Integer> copiasPorReplica = new HashMap<>();
-        int duraveis = 0;
-        int subreplicados = 0;
-        for (EntradaCatalogo chunk : estado.chunks()) {
-            for (String id : chunk.replicas()) copiasPorReplica.merge(id, 1, Integer::sum);
-            if (chunk.estado() == EntradaCatalogo.Estado.DURAVEL) duraveis++;
-            if (chunk.subreplicado()) subreplicados++;
-        }
-
-        StringBuilder texto = new StringBuilder("Chunks | SELADO ")
-                .append(estado.chunks().size() - duraveis)
-                .append(" | DURAVEL ").append(duraveis)
-                .append(" | SUBREPLICADO ").append(subreplicados).append('\n');
-        Map<String, ReplicaRegistry.Replica> telemetria = new HashMap<>();
-        for (ReplicaRegistry.Replica replica : estado.replicas()) telemetria.put(replica.id(), replica);
-        if (estado.idsRegistados().isEmpty()) return texto.append("Sem réplicas registadas.").toString();
-
-        for (String id : estado.idsRegistados().stream().sorted().toList()) {
-            ReplicaRegistry.Replica replica = telemetria.get(id);
-            texto.append(id).append(" | ");
-            if (replica == null) {
-                texto.append("MORTA | ocupação por reportar");
-            } else {
-                texto.append(replica.estado()).append(" | ")
-                        .append(replica.usados()).append('/').append(replica.quota()).append(" bytes");
-            }
-            texto.append(" | chunks no catálogo ").append(copiasPorReplica.getOrDefault(id, 0)).append('\n');
-        }
-        return texto.toString();
-    }
-
-    private static String validadeToken() {
-        long minuto = TimeUnit.MINUTES.toMillis(1);
-        return Wire.TOKEN_VALIDADE_MS % minuto == 0
-                ? Wire.TOKEN_VALIDADE_MS / minuto + " min" : Wire.TOKEN_VALIDADE_MS + " ms";
-    }
-
-    private void responderAsync(SlashCommandInteractionEvent event, boolean efemera,
-                                Supplier<CompletableFuture<String>> operacao) {
-        String comando = event.getName();
-        event.deferReply(efemera).queue(hook -> operacao.get().whenComplete((resposta, erro) -> {
-            if (erro != null) {
-                System.err.println("Falha em /" + comando + " " + causaReal(erro).getClass().getSimpleName());
-                enviarResposta(hook, "Não foi possível concluir /" + comando + ".", comando);
-                return;
-            }
-            enviarResposta(hook, resposta, comando);
-        }), erro -> System.err.println("Falha ao reconhecer /" + comando));
-    }
-
-    private static void enviarResposta(InteractionHook hook, String texto, String comando) {
-        var mensagem = texto.length() <= Message.MAX_CONTENT_LENGTH
-                ? hook.sendMessage(texto)
-                : hook.sendFiles(FileUpload.fromData(texto.getBytes(StandardCharsets.UTF_8), "estado-replicacao.txt"));
-        mensagem.setAllowedMentions(List.of()).queue(ignorado -> { },
-                erro -> System.err.println("Falha ao enviar a resposta de /" + comando));
+        try {
+            registoService.replication().hub().remover(id);
+            registoService.replication().registry().remover(id);
+            event.reply("Réplica removida: " + id).setEphemeral(true).queue();
+        } catch (IOException e) { responderErro(event, "Falha ao remover réplica."); }
     }
 
     private void cmdRajada(

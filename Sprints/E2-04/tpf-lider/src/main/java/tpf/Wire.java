@@ -26,6 +26,13 @@ public final class Wire {
     public static final double ALFA = lerAlfa();
     public static final long BACKOFF_MIN_MS = lerLong("tpf.backoffMin", 1000, 1, Long.MAX_VALUE);
     public static final long BACKOFF_MAX_MS = lerLong("tpf.backoffMax", 30000, 1, Long.MAX_VALUE);
+    public static final long RECONCILIACAO_MS = lerLong("tpf.reconciliacao", 5000, 1, Long.MAX_VALUE);
+    public static final long MANIFESTO_MS = lerLong("tpf.manifesto", 10000, 1, Long.MAX_VALUE);
+    public static final long ESPERA_MANIFESTO_MS = lerLong("tpf.esperaManifesto", 10000, 1, Long.MAX_VALUE);
+    public static final int REPARACOES_POR_RONDA = lerInteiroPositivo("tpf.reparacoes", 20);
+    public static final int DESAFIOS_POR_CHUNK = 8;
+    public static final int DESAFIO_BYTES = 1024;
+    public static final int FALHA = (int) lerLong("tpf.falha", 0, 0, 6);
 
     public static final String TOPICO_LIDER = "tpf-lider";
     public static final String TOPICO_CTL = "tpf-ctl";

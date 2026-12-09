@@ -21,29 +21,36 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Consumer;
 
 /** Coordena a escrita durável, a selagem e a recuperação local. */
 public final class ArquivoLocal implements AutoCloseable {
     private final RegistoLog log;
     private final ChunkCrypto crypto;
     private final Path selados, eventos;
-    private final Consumer<ChunkSelado> aoSelar;
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
     private Chunk aberto = new Chunk();
     private ScheduledFuture<?> prazo;
     private IOException falha;
+    private Replication replication;
+    public synchronized void setReplication(Replication replication) throws IOException {
+        this.replication = replication;
+        for (String linha : Files.readAllLines(eventos)) {
+            String[] p = linha.split(";", 3);
+            if (p.length == 3 && p[1].equals("SELADO")) {
+                String[] d = p[2].split(";");
+                String id = d[0].substring(8);
+                String[] lsns = d[1].substring(4).split("\\.\\.");
+                replication.selado(id, Long.parseLong(lsns[0]), Long.parseLong(lsns[1]),
+                        Long.parseLong(d[2].substring(8)));
+            }
+        }
+    }
 
     private record ChunkRecuperado(String id, List<Registo> registos, int tamanho) { }
 
     public ArquivoLocal(RegistoLog log, byte[] key, Path dados) throws IOException {
-        this(log, key, dados, ignorado -> { });
-    }
-
-    ArquivoLocal(RegistoLog log, byte[] key, Path dados, Consumer<ChunkSelado> aoSelar) throws IOException {
         this.log = log;
         this.crypto = new ChunkCrypto(key);
-        this.aoSelar = aoSelar;
         this.selados = dados.resolve("selados");
         this.eventos = dados.resolve("eventos-lider.txt");
         Files.createDirectories(selados);
@@ -56,7 +63,14 @@ public final class ArquivoLocal implements AutoCloseable {
     }
 
     private void evento(String tipo, String detalhe) throws IOException {
-        EventosLider.registar(eventos, tipo, detalhe);
+        byte[] linha = (System.currentTimeMillis() + ";" + tipo + ";" + detalhe + "\n").getBytes(StandardCharsets.UTF_8);
+        try (FileChannel c = FileChannel.open(eventos, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND)) {
+            ByteBuffer b = ByteBuffer.wrap(linha);
+            while (b.hasRemaining()) {
+                if (c.write(b) <= 0) throw new IOException("Escrita de evento sem progresso");
+            }
+            c.force(true);
+        }
     }
 
     /** Grava e força o ficheiro temporário antes da publicação. */
@@ -207,11 +221,6 @@ public final class ArquivoLocal implements AutoCloseable {
             if (!eventosVerificados.containsKey(chunk.id())) evento("SELADO", detalhe(chunk));
             if (pendentes.contains(chunk.id())) Files.delete(ficheiro(chunk.id(), ".pending"));
         }
-        for (ChunkRecuperado chunk : chunks) {
-            List<Registo> registos = chunk.registos();
-            aoSelar.accept(new ChunkSelado(chunk.id(), registos.get(0).getLsn(),
-                    registos.get(registos.size() - 1).getLsn(), chunk.tamanho()));
-        }
         while (indice < logRegistos.size()) {
             aberto.adicionar(logRegistos.get(indice++));
             if (aberto.tamanho() >= Wire.CHUNK_MAX_BYTES) selar();
@@ -259,11 +268,11 @@ public final class ArquivoLocal implements AutoCloseable {
             escreverNovo(ficheiro(id, ".pending"), new byte[0]);
             concluirPendente(id);
             evento("SELADO", "chunkId=" + id + ";lsn=" + de + ".." + ate + ";tamanho=" + bin.length);
+            if (replication != null) replication.selado(id, de, ate, bin.length);
             Files.delete(ficheiro(id, ".pending"));
             if (prazo != null) prazo.cancel(false);
             aberto = new Chunk();
             prazo = null;
-            aoSelar.accept(new ChunkSelado(id, de, ate, bin.length));
         } catch (GeneralSecurityException e) { throw new IOException("Falha criptográfica", e); }
     }
 

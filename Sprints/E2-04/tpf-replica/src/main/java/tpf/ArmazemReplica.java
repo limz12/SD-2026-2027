@@ -23,6 +23,7 @@ final class ArmazemReplica {
     private final Path pasta;
     private final long quota;
     private long usados;
+    private long versaoManifesto;
 
     ArmazemReplica(Path pasta, long quota) throws IOException {
         this.pasta = pasta;
@@ -30,10 +31,72 @@ final class ArmazemReplica {
         for (Path bin : ficheirosBin()) {
             usados = Math.addExact(usados, Files.size(bin));
         }
+        if (Files.exists(pasta.resolve("manifesto.bin"))) {
+            MensagemWire manifesto = MensagemWire.decode(Files.readString(pasta.resolve("manifesto.bin")));
+            if (manifesto.tipo() != MensagemWire.Tipo.MANIFESTO) throw new IOException("manifesto.bin inválido");
+            versaoManifesto = Long.parseLong(manifesto.campos().get(0));
+        }
     }
 
     long usados() {
         return usados;
+    }
+
+    long versaoManifesto() { return versaoManifesto; }
+
+    MensagemWire manifesto() throws IOException {
+        Path ficheiro = pasta.resolve("manifesto.bin");
+        return Files.exists(ficheiro) ? MensagemWire.decode(Files.readString(ficheiro)) : null;
+    }
+
+    boolean guardarManifesto(MensagemWire mensagem) throws IOException {
+        if (mensagem.tipo() != MensagemWire.Tipo.MANIFESTO) throw new ProtocolException("Manifesto inválido");
+        long versao;
+        try { versao = Long.parseLong(mensagem.campos().get(0)); }
+        catch (NumberFormatException e) { throw new ProtocolException("Versão de manifesto inválida"); }
+        if (versao <= versaoManifesto) return false;
+        String id = mensagem.campos().get(1);
+        if (!id.equals(hash(descodificar(mensagem.campos().get(5))))) throw new ProtocolException("Hash do manifesto inválido");
+        gravarAtomico(pasta.resolve("manifesto.bin"), mensagem.encode().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        versaoManifesto = versao;
+        return true;
+    }
+
+    MensagemWire dados(String replica, String pedido, String id) throws IOException {
+        if (!FORMATO_ID.matcher(id).matches()) throw new ProtocolException("Identificador inválido");
+        Path bin = pasta.resolve(id + ".bin"), hdr = pasta.resolve(id + ".hdr");
+        if (!Files.isRegularFile(bin, LinkOption.NOFOLLOW_LINKS)
+                || !Files.isRegularFile(hdr, LinkOption.NOFOLLOW_LINKS)) return null;
+        String[] campos = Files.readString(hdr).strip().split(";", -1);
+        if (campos.length != 3) throw new IOException("Cabeçalho inválido");
+        return new MensagemWire(MensagemWire.Tipo.DATA, List.of(replica, pedido, id,
+                campos[0], campos[1], campos[2], Base64.getEncoder().encodeToString(Files.readAllBytes(bin))));
+    }
+
+    boolean remover(String id) throws IOException {
+        if (!FORMATO_ID.matcher(id).matches()) throw new ProtocolException("Identificador inválido");
+        Path bin = pasta.resolve(id + ".bin"), hdr = pasta.resolve(id + ".hdr");
+        if (!existeFicheiro(bin)) { Files.deleteIfExists(hdr); return false; }
+        long tamanho = Files.size(bin);
+        Files.delete(bin);
+        Files.deleteIfExists(hdr);
+        usados -= tamanho;
+        return true;
+    }
+
+    String posse(String id, long inicio, int comprimento, byte[] nonce) throws IOException {
+        if (!FORMATO_ID.matcher(id).matches() || inicio < 0 || comprimento <= 0 || comprimento > Wire.DESAFIO_BYTES)
+            throw new ProtocolException("Desafio inválido");
+        Path bin = pasta.resolve(id + ".bin");
+        if (!Files.isRegularFile(bin, LinkOption.NOFOLLOW_LINKS) || inicio > Files.size(bin) - comprimento) return null;
+        byte[] bytes = new byte[nonce.length + comprimento];
+        System.arraycopy(nonce, 0, bytes, 0, nonce.length);
+        try (var canal = java.nio.channels.FileChannel.open(bin, StandardOpenOption.READ)) {
+            java.nio.ByteBuffer bloco = java.nio.ByteBuffer.wrap(bytes, nonce.length, comprimento);
+            while (bloco.hasRemaining()) if (canal.read(bloco, inicio + bloco.position() - nonce.length) < 0)
+                throw new IOException("Chunk truncado durante desafio");
+        }
+        return hash(bytes);
     }
 
     List<String> inventario() throws IOException {

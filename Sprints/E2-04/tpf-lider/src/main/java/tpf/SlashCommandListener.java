@@ -1,6 +1,8 @@
 
 package tpf;
 
+import java.io.IOException;
+
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
@@ -442,21 +444,18 @@ public final class SlashCommandListener extends ListenerAdapter {
 
         int n = event.getOption("n").getAsInt();
 
-        if (n < 0) {
+        if (n < Wire.W_MIN) {
 
             responderErro(
                 event,
-                "`<n>` deve ser >= 0."
+                "`<n>` deve ser >= W_MIN (" + Wire.W_MIN + ")."
             );
 
             return;
         }
 
-        event.reply(
-            "`/config r` recebido: n="
-            + n
-            + " — ainda não implementado"
-        ).queue();
+        responderAsync(event, true, () -> escritaReplicada.configurarR(n)
+                .thenApply(ignorado -> "R configurado para " + n + ". A reconciliação foi agendada."));
     }
 
     private void cmdRecuperar(
@@ -465,24 +464,29 @@ public final class SlashCommandListener extends ListenerAdapter {
         int de = event.getOption("de").getAsInt();
         int ate = event.getOption("ate").getAsInt();
 
-        if (de < 0 || ate < de) {
+        if (de < 1 || ate < de) {
 
             responderErro(
                 event,
                 "Intervalo inválido "
-                + "(`de` >= 0 e `ate` >= `de`)."
+                + "(`de` >= 1 e `ate` >= `de`)."
             );
 
             return;
         }
 
-        event.reply(
-            "`/recuperar` recebido: de="
-            + de
-            + ", ate="
-            + ate
-            + " — ainda não implementado"
-        ).queue();
+        responderAsync(event, true, () -> CompletableFuture.supplyAsync(() -> {
+            try {
+                Recovery.Resultado resultado = escritaReplicada.recovery().recuperar(de, ate);
+                StringBuilder texto = new StringBuilder();
+                for (Registo registo : resultado.registos()) texto.append(registo.getLsn())
+                        .append(" | ").append(registo.getTexto()).append('\n');
+                texto.append("Réplicas usadas: ").append(String.join(", ", resultado.replicas()));
+                if (!resultado.falhas().isEmpty()) texto.append("\nFalhas de integridade: ")
+                        .append(String.join(", ", resultado.falhas()));
+                return texto.toString();
+            } catch (IOException e) { throw new java.util.concurrent.CompletionException(e); }
+        }));
     }
 
     private void cmdReplicaRemover(
@@ -513,13 +517,19 @@ public final class SlashCommandListener extends ListenerAdapter {
         for (EntradaCatalogo chunk : estado.chunks()) {
             for (String id : chunk.replicas()) copiasPorReplica.merge(id, 1, Integer::sum);
             if (chunk.estado() == EntradaCatalogo.Estado.DURAVEL) duraveis++;
-            if (chunk.subreplicado()) subreplicados++;
+            if (chunk.replicas().size() < estado.r()) subreplicados++;
         }
 
         StringBuilder texto = new StringBuilder("Chunks | SELADO ")
                 .append(estado.chunks().size() - duraveis)
                 .append(" | DURAVEL ").append(duraveis)
-                .append(" | SUBREPLICADO ").append(subreplicados).append('\n');
+                .append(" | menos de R ").append(subreplicados)
+                .append(" | exatamente R ").append(estado.chunks().stream()
+                        .filter(c -> c.replicas().size() == estado.r()).count())
+                .append(" | mais de R ").append(estado.chunks().stream()
+                        .filter(c -> c.replicas().size() > estado.r()).count())
+                .append(" | manifesto v").append(estado.versaoManifesto())
+                .append(" | reparações em curso ").append(estado.reparacoesEmCurso()).append('\n');
         Map<String, ReplicaRegistry.Replica> telemetria = new HashMap<>();
         for (ReplicaRegistry.Replica replica : estado.replicas()) telemetria.put(replica.id(), replica);
         if (estado.idsRegistados().isEmpty()) return texto.append("Sem réplicas registadas.").toString();
@@ -549,8 +559,12 @@ public final class SlashCommandListener extends ListenerAdapter {
         String comando = event.getName();
         event.deferReply(efemera).queue(hook -> operacao.get().whenComplete((resposta, erro) -> {
             if (erro != null) {
-                System.err.println("Falha em /" + comando + " " + causaReal(erro).getClass().getSimpleName());
-                enviarResposta(hook, "Não foi possível concluir /" + comando + ".", comando);
+                Throwable causa = causaReal(erro);
+                System.err.println("Falha em /" + comando + " " + causa.getClass().getSimpleName());
+                String detalhe = comando.equals("recuperar") && causa instanceof IOException
+                        ? "Não foi possível recuperar: " + causa.getMessage()
+                        : "Não foi possível concluir /" + comando + ".";
+                enviarResposta(hook, detalhe, comando);
                 return;
             }
             enviarResposta(hook, resposta, comando);
@@ -560,7 +574,7 @@ public final class SlashCommandListener extends ListenerAdapter {
     private static void enviarResposta(InteractionHook hook, String texto, String comando) {
         var mensagem = texto.length() <= Message.MAX_CONTENT_LENGTH
                 ? hook.sendMessage(texto)
-                : hook.sendFiles(FileUpload.fromData(texto.getBytes(StandardCharsets.UTF_8), "estado-replicacao.txt"));
+                : hook.sendFiles(FileUpload.fromData(texto.getBytes(StandardCharsets.UTF_8), comando + ".txt"));
         mensagem.setAllowedMentions(List.of()).queue(ignorado -> { },
                 erro -> System.err.println("Falha ao enviar a resposta de /" + comando));
     }

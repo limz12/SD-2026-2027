@@ -167,6 +167,9 @@ public final class LeaderBot {
              * de cifra e derivação de DEKs.
              */
             verificarChaveAusente(pastaDados);
+            boolean recuperarDisco = Files.exists(pastaDados.resolve("master.key"))
+                    && Files.notExists(pastaDados.resolve("catalogo.txt"))
+                    && Files.exists(pastaDados.resolve("replicas.txt"));
             MasterKey masterKey =
                     MasterKey.carregarOuCriar(
                         pastaDados.resolve("master.key")
@@ -178,9 +181,15 @@ public final class LeaderBot {
              * Um ficheiro inválido impede
              * o arranque.
              */
-            registoLog = new RegistoLog(
-                pastaDados.resolve("registos.log")
-            );
+            escritaReplicada = new EscritaReplicada(pastaDados);
+            hub = new PubSubHub(pastaDados, escritaReplicada::receber);
+            byte[] chaveRecuperacao = masterKey.getBytes();
+            Recovery recovery;
+            try { recovery = escritaReplicada.configurarRecuperacao(chaveRecuperacao, hub::publish); }
+            finally { java.util.Arrays.fill(chaveRecuperacao, (byte) 0); }
+            hub.arrancar();
+            if (recuperarDisco) escritaReplicada.definirVersaoManifesto(recovery.recuperarTudo());
+            registoLog = new RegistoLog(pastaDados.resolve("registos.log"));
 
             /*
              * 4. Criar o serviço comum.
@@ -188,10 +197,7 @@ public final class LeaderBot {
              * Ambos os listeners utilizarão
              * esta mesma instância.
              */
-            escritaReplicada = new EscritaReplicada(pastaDados);
-            hub = new PubSubHub(pastaDados, escritaReplicada::receber);
             registoService = new RegistoService(registoLog, masterKey, pastaDados, escritaReplicada::submeter);
-            hub.arrancar();
             escritaReplicada.iniciar(hub::publish);
 
             System.out.println(

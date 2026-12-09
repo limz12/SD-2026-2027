@@ -89,6 +89,7 @@ public final class ReplicaRegistry {
         });
 
         List<String> escolhidas = placement.choose(chunkId, tamanho, count, candidatas, exclude);
+        if (Wire.FALHA == 1) return escolhidas;
         for (String id : escolhidas) {
             RegistoReplica replica = replicas.get(id);
             replica.reservas.put(chunkId, tamanho);

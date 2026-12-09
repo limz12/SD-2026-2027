@@ -1,44 +1,32 @@
-[CmdletBinding()]
-param(
-    [ValidateNotNullOrEmpty()]
-    [string]$PastaDados = (Join-Path $PSScriptRoot 'dados-lider'),
-    [hashtable]$Propriedades = @{}
-)
-
 $ErrorActionPreference = 'Stop'
 
 $projeto = $PSScriptRoot
-$dados = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PastaDados)
+$repositorio = (Resolve-Path -LiteralPath (Join-Path $projeto '../../..')).Path
+$dados = Join-Path $projeto 'dados-lider'
 $pom = Join-Path $projeto 'pom.xml'
 
-if (-not (Get-Command mvn -ErrorAction SilentlyContinue)) {
-    throw 'Maven nao encontrado no PATH.'
+$mavenLocal = Join-Path $projeto '../../.tools/apache-maven-3.9.16/bin/mvn.cmd'
+$maven = if (Get-Command mvn -ErrorAction SilentlyContinue) {
+    (Get-Command mvn).Source
+} elseif (Test-Path -LiteralPath $mavenLocal) {
+    (Resolve-Path -LiteralPath $mavenLocal).Path
+} else {
+    Write-Error 'Maven nao encontrado no PATH nem em Sprints/.tools.'
+    exit 1
 }
 
 if (-not (Get-Command java -ErrorAction SilentlyContinue)) {
-    throw 'Java nao encontrado no PATH.'
+    Write-Error 'Java nao encontrado no PATH.'
+    exit 1
 }
-
-$argumentos = @('-f', $pom, "-Dtpf.dataDir=$dados", '-Dexec.mainClass=tpf.LeaderBot')
-foreach ($nome in $Propriedades.Keys) {
-    if ($nome -cnotmatch '^tpf\.[a-zA-Z][a-zA-Z0-9]*$' -or $nome -ceq 'tpf.dataDir') {
-        throw 'Usa nomes tpf.* em -Propriedades e -PastaDados para definir tpf.dataDir.'
-    }
-
-    $valor = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0}', $Propriedades[$nome])
-    $argumentos += "-D$nome=$valor"
-}
-$argumentos += @('compile', 'org.codehaus.mojo:exec-maven-plugin:3.5.0:java')
 
 Write-Host "Pasta de dados: $dados"
 Write-Host 'A chave existente sera reutilizada; se nao existir, o lider tentara cria-la.'
 
-Push-Location -LiteralPath $projeto
+Push-Location -LiteralPath $repositorio
 try {
-    & mvn @argumentos
-    $resultado = $LASTEXITCODE
+    & $maven -f $pom "-Dtpf.dataDir=$dados" '-Dexec.mainClass=tpf.LeaderBot' compile 'org.codehaus.mojo:exec-maven-plugin:3.5.0:java'
+    exit $LASTEXITCODE
 } finally {
     Pop-Location
 }
-
-exit $resultado

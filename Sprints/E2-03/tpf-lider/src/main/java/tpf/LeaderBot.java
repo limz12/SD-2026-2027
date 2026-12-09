@@ -6,6 +6,7 @@ import java.nio.file.Path;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.util.List;
+import java.util.Set;
 
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.JDABuilder;
@@ -21,7 +22,58 @@ public final class LeaderBot {
     private static final String NOME_CANAL_ARQUIVO =
             "arquivo";
 
+    private static final Set<String> PROPRIEDADES_PERMITIDAS =
+            Set.of(
+                "tpf.dataDir",
+                "tpf.chunkMaxBytes",
+                "tpf.padBytes",
+                "tpf.selagemMs"
+                ,"tpf.porto", "tpf.periodoHbMs", "tpf.suspeitaMs", "tpf.mortaMs",
+                "tpf.tokenValidadeMs", "tpf.r", "tpf.wMin", "tpf.ackTimeoutMs",
+                "tpf.maxRondas", "tpf.margemBytes", "tpf.alfa", "tpf.backoffMinMs", "tpf.backoffMaxMs"
+            );
+
     private LeaderBot() {
+    }
+
+    /**
+     * Verifica se existem propriedades tpf.*
+     * desconhecidas.
+     */
+    private static void validarNomesPropriedades() {
+
+        for (String nome :
+                System.getProperties().stringPropertyNames()) {
+
+            if (nome.startsWith("tpf.")
+                    && !PROPRIEDADES_PERMITIDAS.contains(nome)) {
+
+                throw new IllegalArgumentException(
+                    "Propriedade JVM desconhecida: "
+                    + nome
+                );
+            }
+        }
+    }
+
+    /**
+     * Força a inicialização e validação
+     * da configuração Wire.
+     */
+    private static void validarWire() {
+
+        int chunkMax = Wire.CHUNK_MAX_BYTES;
+        int padBytes = Wire.PAD_BYTES;
+        long selagemMs = Wire.SELAGEM_MS;
+
+        if (chunkMax <= 0
+                || padBytes <= 0
+                || selagemMs <= 0) {
+
+            throw new IllegalArgumentException(
+                "Configuração Wire inválida."
+            );
+        }
     }
 
     /**
@@ -123,31 +175,11 @@ public final class LeaderBot {
         }
     }
 
-    private static void fecharReplicacao(EscritaReplicada escrita, PubSubHub hub) {
-        if (escrita != null) {
-            try {
-                escrita.close();
-            } catch (IOException e) {
-                apresentarErro("Falha ao fechar a escrita replicada", e);
-            }
-        }
-        if (hub != null) {
-            try {
-                hub.stop(2000);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                apresentarErro("Encerramento do hub interrompido", e);
-            }
-        }
-    }
-
     private static int executar() {
 
         JDA jda = null;
         RegistoLog registoLog = null;
         RegistoService registoService = null;
-        EscritaReplicada escritaReplicada = null;
-        PubSubHub hub = null;
 
         boolean inicializado = false;
 
@@ -156,7 +188,8 @@ public final class LeaderBot {
             /*
              * 1. Validar configuração.
              */
-            Wire.validarNomesPropriedades(DATA_DIR_PROPERTY);
+            validarNomesPropriedades();
+            validarWire();
 
             Path pastaDados = resolverPastaDados();
 
@@ -188,11 +221,8 @@ public final class LeaderBot {
              * Ambos os listeners utilizarão
              * esta mesma instância.
              */
-            escritaReplicada = new EscritaReplicada(pastaDados);
-            hub = new PubSubHub(pastaDados, escritaReplicada::receber);
-            registoService = new RegistoService(registoLog, masterKey, pastaDados, escritaReplicada::submeter);
-            hub.arrancar();
-            escritaReplicada.iniciar(hub::publish);
+            registoService =
+                    new RegistoService(registoLog, masterKey, pastaDados);
 
             System.out.println(
                 "Chave mestra inicializada."
@@ -251,8 +281,6 @@ public final class LeaderBot {
             SlashCommandListener slashListener =
                     new SlashCommandListener(
                         registoService,
-                        escritaReplicada,
-                        hub,
                         guildId,
                         canalArquivoId
                     );
@@ -288,8 +316,6 @@ public final class LeaderBot {
             final JDA botFinal = jda;
             final RegistoService serviceFinal =
                     registoService;
-            final EscritaReplicada escritaFinal = escritaReplicada;
-            final PubSubHub hubFinal = hub;
 
             Runtime.getRuntime().addShutdownHook(
                 new Thread(() -> {
@@ -307,8 +333,6 @@ public final class LeaderBot {
                             + "do serviço de registo",
                             e
                         );
-                    } finally {
-                        fecharReplicacao(escritaFinal, hubFinal);
                     }
 
                 }, "encerramento-lider")
@@ -326,7 +350,7 @@ public final class LeaderBot {
             );
 
             System.out.println(
-                "Serviço de registo local pronto. Hub WebSocket no porto " + Wire.PORTO
+                "Serviço de registo durável pronto."
             );
 
             inicializado = true;
@@ -401,7 +425,6 @@ public final class LeaderBot {
                         );
                     }
                 }
-                fecharReplicacao(escritaReplicada, hub);
             }
         }
 
